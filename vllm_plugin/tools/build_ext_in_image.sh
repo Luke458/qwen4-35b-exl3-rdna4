@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# LEGACY (vLLM 0.28 podman route, not maintained): the current route is vLLM main, natively, via
+# vllm_plugin/tools/build_vllm_main.sh and run_exl3_native.sh. The 0.28 release: github.com/Luke458/qwen38-27b-exl3-rdna4
 # Build the ROCm fork's kernel extension inside the rdna4 vLLM image (its torch ABI).
 #   build_ext_in_image.sh <out-dir>
 # Prepares a fresh copy of the pinned fork with the experimental profile patches

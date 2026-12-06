@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# LEGACY (vLLM 0.28 podman route, not maintained): the current route is vLLM main, natively, via
+# vllm_plugin/tools/build_vllm_main.sh and run_exl3_native.sh. The 0.28 release: github.com/Luke458/qwen38-27b-exl3-rdna4
 # Serve an EXL3 checkpoint with the rdna4 vLLM image + the exl3rocm plugin (rootless podman).
 #   run_exl3_server.sh <model-dir> <served-name> [extra vllm serve args...]
 # EXL3_EXT_DIR: the container-built exllamav3_ext*.so (default ~/models/exl3ext).
