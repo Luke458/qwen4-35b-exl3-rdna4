@@ -3,8 +3,9 @@
 Local serving of **Qwen4-35B-A3B** as an EXL3 quant
 ([Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB)) on an
 **AMD Radeon RX 9070 XT (gfx1201, 16 GB)**, through vLLM main: an OpenAI-compatible endpoint with reasoning
-and tool calls, 36-48k tokens of context (16k with vision or speculative decoding) and ~80 tok/s decode, inside
-16 GB of VRAM next to a desktop.
+and tool calls, **up to 160k tokens of context on a 16 GB card that also drives a desktop**, 70-85 tok/s decode.
+Long context comes from vLLM's Octave KV cache (3-4 bits per value); vision runs at 32k and MTP speculative
+decoding at 64k.
 The same repo also serves **Qwen3.8-27B EXL3** with MTP and vision at ~80 tok/s ([below](#qwen38-27b)).
 
 It is a vLLM plugin ([`vllm_plugin/`](vllm_plugin/README.md)) that runs the checkpoint's trellis-quantized
@@ -14,11 +15,12 @@ are distributed here.
 
 | Qwen4-35B-A3B, 16 GB card | |
 |---|---|
-| context | 36,864 tokens (default), 48k, 32k; 16k with MTP or with vision; fp8 KV cache |
-| decode, one stream | **78-80 tok/s** (36k); **82-90 tok/s** with MTP (16k); 70-80 tok/s right after a 35-49k-token prompt |
-| prompt processing | ~1.5k tok/s at 35-49k tokens, ~1.35k tok/s at 3.5k |
-| server VRAM at peak | 14,722 MiB (36k) to 15,085 MiB (vision), with a near-full prompt |
-| features | chat, reasoning (`reasoning` field), OpenAI tool calls; images in the `vision-16k` profile |
+| context | 64k (default), 128k or 160k tokens, text; 64k with MTP; 32k with vision; Octave KV cache (`octave_k3v4`) |
+| decode, one stream | 71-73 tok/s; **80-85 tok/s** with MTP; 79-80 tok/s with the fp8-KV profile (48k) |
+| prompt processing | ~1.7k tok/s at 62-155k tokens, ~1.6k tok/s at 3.5k |
+| server VRAM at peak | 14,431 MiB (64k) to 14,928 MiB (160k), with a near-full prompt: ~1-1.45 GiB left for the desktop |
+| long-context recall | 5 of 5 hidden codes retrieved at 62k, 125k and 155k tokens |
+| features | chat, reasoning (`reasoning` field), OpenAI tool calls; images in the `vision-32k` profile |
 
 Measured on 2026-12-06/07 with vLLM commit `7f302bd`; the technical write-up, including the bugs found on the way,
 is in [docs/QWEN4.md](docs/QWEN4.md). This is an experimental, narrowly tested setup: one card, one checkpoint.
@@ -48,7 +50,7 @@ vllm_plugin/tools/build_vllm_main.sh
 uvx --from huggingface_hub hf download Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB \
   --revision 7bcdef51fda6862f8fbf13c7f3f2928d0b5c5ad5 --local-dir ~/models/qwen4-35b-a3b-exl3-16gb
 
-# 3. serve (36k context, text; ./serve-qwen4.sh --list shows the profiles)
+# 3. serve (64k context, text; ./serve-qwen4.sh --list shows the profiles)
 ./serve-qwen4.sh
 ```
 
@@ -75,40 +77,52 @@ field (allow a larger `max_tokens`). OpenAI-style `tools` come back as `tool_cal
 ## Profiles (Qwen4, 16 GB)
 
 `./serve-qwen4.sh <profile>` picks one; arguments after the profile go to `vllm serve`. "Server peak" is the
-server's own VRAM with a prompt close to the context limit. Your desktop's VRAM use (`rocm-smi --showmeminfo vram`
-before starting; the desktop plus ComfyUI varied between 0.7 and 1.9 GiB on the test machine) comes on top of it,
-out of the card's 16,304 MiB; keep the total below ~16,100 MiB. The last column is how much desktop VRAM that
-allows.
+server's own VRAM with a prompt close to the context limit. Everything else on the card (your desktop; check
+`rocm-smi --showmeminfo vram` before starting) comes on top of it. The last column is 15,900 MiB minus the peak:
+15,900 MiB of the card's 16,304 is the line the test runs' watchdog enforced, and the launcher warns when other
+apps already use more than that allowance. The test desktop used 0.55-1.9 GiB depending on what was open.
 
-| profile | context | KV pool (fp8) | KV tokens | decode | server peak | desktop VRAM that fits |
-|---|---:|---:|---:|---|---:|---:|
-| `36k` (default) | 36,864 | 576 MiB | 41,672 | 78-80 tok/s | 14,722 MiB | ~1.35 GiB |
-| `48k` | 49,152 | 672 MiB | 50,846 | 70-80 tok/s (server 78) | 14,954 MiB | ~1.1 GiB |
-| `32k` | 32,768 | 512 MiB | 35,888 | 79-80 tok/s | ≤ 14,787 MiB | ~1.3 GiB |
-| `mtp1-16k` | 16,384 | 480 MiB | 18,311 | **82-90 tok/s** (MTP, 1 draft token) | 14,872 MiB | ~1.2 GiB |
-| `vision-16k` | 16,384 | 336 MiB | 18,904 | 78 tok/s | 15,085 MiB | ~0.8 GiB |
+| profile | context | KV cache | KV tokens | decode | prefill (long prompt) | server peak | desktop allowance |
+|---|---:|---|---:|---|---|---:|---:|
+| `64k` (default) | 65,536 | Octave, 480 MiB | 68,812 | 72 tok/s | 1,744 tok/s at 62k | 14,431 MiB | 1,469 MiB |
+| `128k` | 131,072 | Octave, 900 MiB | 145,840 | 71-73 tok/s | 1,740 tok/s at 125k | 14,921 MiB | 979 MiB |
+| `160k` | 163,840 | Octave, 1,150 MiB | 192,416 | 70-71 tok/s | 1,689 tok/s at 155k | 14,928 MiB | 972 MiB |
+| `mtp1-64k` | 65,536 | Octave, 600 MiB | 69,905 | **80-85 tok/s** (MTP, 1 draft token) | 1,638 tok/s at 62k | 14,815 MiB | 1,085 MiB |
+| `vision-32k` | 32,768 | Octave, 300 MiB | 35,498 | ~70 tok/s (server) | | 14,810 MiB | 1,090 MiB |
+| `fp8-48k` | 49,152 | fp8, 672 MiB | 50,846 | 79-80 tok/s | 1,514 tok/s at 49k | 14,545 MiB | 1,355 MiB |
 
 All profiles run one sequence with 1,024-token prefill chunks, no prefix caching, breakable CUDA graphs and a
-32 MiB ROCr scratch limit (`HSA_SCRATCH_SINGLE_LIMIT`, saves ~110 MiB); the text and vision profiles capture
-graphs for batch size 1 only (saves ~56 MiB). The `32k` peak was measured before those two savings, so it is an
-upper bound. The exact flags are in `serve-qwen4.sh`. Prompt processing is ~1.5k tok/s on 35-49k-token prompts and
-~1.35k tok/s on 3.5k-token ones; MTP drafts are accepted 74-78% of the time (mean 1.72-1.78 tokens per step).
+32 MiB ROCr scratch limit; all but `mtp1-64k` capture graphs for batch size 1 only. `160k`, `mtp1-64k` and
+`vision-32k` keep the hyper-connection down-projection as EXL3 (`EXL3_HC_EXL3=down`: ~300 MiB lower peak, ~3%
+slower decode). MTP accepted the draft token 80% of the time at 64k (mean 1.80 tokens per step). The exact flags
+are in `serve-qwen4.sh`; measurements and logs are in [docs/QWEN4.md](docs/QWEN4.md#16-gb-profiles).
+
+**Octave vs fp8 KV.** Octave (`octave_k3v4`: K at 3 bits with a 4-bit RoPE block, V at 4 bits, from vLLM main's
+ROCm backend) holds about 1.8x the tokens of fp8 in the same memory (90,624 vs 50,846 tokens in 672 MiB) and
+prefilled ~15% faster at 45k tokens (1,740 vs 1,504 tok/s). With greedy sampling, a short answer (why the sky is
+blue) matched fp8 word for word; a long summary was worded differently but stayed correct. Decode is about 8% slower than fp8 (73 vs 78-80 tok/s back to back). `fp8-48k` is the profile to pick for 8-bit KV.
 
 ## Limits
 
-- **Context vs. features.** Vision and MTP each cost VRAM (vision weights +0.84 GiB, MTP head +0.31 GiB), so
-  they come with 16k of context; 36-48k is text only without MTP. MTP with 2 draft tokens fits only 8k (72-79
-  tok/s) and 3 draft tokens do not fit.
-- **Vision is preliminary.** Through the server, a test image with a red square and a blue circle was described
-  with both shapes and colors right, plus a green triangle that is not in the image (the same answer in three
-  runs).
+- **KV quality.** Upstream lists Octave's quality evaluation (GSM8K, long-document NLL) as still to be done. The
+  checks here are a recall test (five four-digit codes hidden at 5-95% depth, all five retrieved at 62k, 125k and
+  155k tokens) plus spot checks of chat, tool calls, summaries and one image. Use `fp8-48k` if you would rather
+  not depend on a 3-4 bit cache.
+- **Context vs. features.** Vision runs at 32k (`vision-32k`) and MTP at 64k (`mtp1-64k`); 128-160k is text only
+  without MTP.
+- **Vision checked on one test image.** Through the server, a drawn image with a red square, a blue circle and a
+  green triangle was described correctly (all three shapes and colors, in every run).
+- **Comparison with the checkpoint's model card.** Mia-AiLab's card targets 256K context with INT4 KV, vision and
+  MTP on 16 GB using their TensorFold runtime, and does not publish a measured peak. With vLLM here, the measured
+  limit on a 16 GB card shared with a desktop is 160k text-only with ~1 GiB left for the desktop, or 32k with
+  vision, or 64k with MTP.
 - **One request at a time**, no prefix caching: follow-up turns re-read the whole conversation.
 - **Compressed storage slows the first requests.** The 38 GiB n-gram table is read in random 4 KiB rows from the
   checkpoint files. On btrfs with `compress=zstd` (the test machine's default), each row read decompresses a
   whole compressed extent, so the first requests after a start are slow. Cold server, first round, compressed vs
   uncompressed copy: a 3.5k-token prompt plus 200 tokens 9.46 s vs 6.65 s, the first tool call 4.67 s vs 0.90 s,
-  the first 300-token decode 51.5 vs 66.9 tok/s. Once warm both are the same (~5.1 s, ~78 tok/s), and so is the
-  load time. On btrfs, create the model directory with `chattr +m` (no compression for new files) before
+  the first 300-token decode 51.5 vs 66.9 tok/s (fp8 KV at 48k). Once warm both are the same (~5.1 s, ~78
+  tok/s), and so is the load time. On btrfs, create the model directory with `chattr +m` (no compression for new files) before
   downloading into it, or copy an existing download into such a directory; `chattr` does not rewrite files
   already there.
 - **Allocator.** Do not enable `expandable_segments` (`PYTORCH_CUDA_ALLOC_CONF` / `PYTORCH_HIP_ALLOC_CONF`): on this

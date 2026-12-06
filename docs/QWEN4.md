@@ -10,7 +10,8 @@ of VRAM in use by the desktop during the measurements, subtracted from the "serv
 - [Architecture mapping](#architecture-mapping)
 - [Plugin pieces](#plugin-pieces)
 - [Findings](#findings)
-- [Memory](#memory)
+- [Octave KV cache](#octave-kv-cache)
+- [Memory](#memory) and [16 GB profiles](#16-gb-profiles)
 - [Open issues](#open-issues)
 - [Standalone exllamav3 path](#standalone-exllamav3-path)
 
@@ -39,7 +40,7 @@ supplies that.
 | input embedding | bf16 [248,320 x 2,048] (0.95 GiB as fp16) | GPU tensor | pinned host memory read through UVA (below) |
 | `lm_head` | EXL3 6 bpw | `ParallelLMHead` | EXL3 linear method |
 | MTP layer | EXL3, experts 2 / 2 / 3 bits; checkpoint prefix `mtp.layers.40.*` | `amd/mtp.py` | key remap (subtract `num_hidden_layers`), shared embedding / lm_head placeholders |
-| vision tower | bf16 (+0.84 GiB) | loaded unless `--language-model-only`; vLLM's `Qwen3VLProcessor` preprocesses images | loaded only in the `vision-16k` profile (`EXL3_TEXT_ONLY=0`) |
+| vision tower | bf16 (+0.84 GiB) | loaded unless `--language-model-only`; vLLM's `Qwen3VLProcessor` preprocesses images | loaded only in the `vision-32k` profile (`EXL3_TEXT_ONLY=0`) |
 
 Smaller fixes in `plugin.py`: the checkpoint's config has `"seed": null`, which vLLM's ROCm PLE layer passes to
 `int()`, so the plugin sets 1234 (the seed only derives the PLE layer multipliers, which the checkpoint stores
@@ -96,11 +97,23 @@ only its tokens' rows over PCIe (4 KiB each) without a host sync, and the view's
 is safe in captured graphs. It saved 966 MiB of VRAM. On by default for Qwen4 (`EXL3_HOST_EMBEDDING=0/1`
 forces it).
 
-**Cached-memory trim** (`plugin.py`). Without expandable segments (see below), memory freed after long prefills
-stays in the caching allocator: per-chunk temporaries grow with the context and a larger request cannot reuse
-smaller cached segments. At 56k tokens that was +0.68 GiB reserved for +0.16 GiB allocated. After each step, if
-more than `EXL3_TRIM_CACHED_MB` (default 256) is cached but unused, the plugin releases it. The check reads
-host-side counters only.
+**QSA logits buffer** (`install_qsa_logits_buffer` in `qwen4.py`). The QSA indexer's paged scoring allocates fp32
+logits of `[chunk rows, context / 4]` per call, 47 MiB per step at 48k. Each prefill step asks for a slightly larger
+block than the cached ones, so the caching allocator mapped a new segment every step or two (+330 MiB reserved over a
+48k prefill). Eager prefill calls now take a view of one persistent buffer sized for the largest call
+(`max_num_batched_tokens x max_model_len / 4`, capped at vLLM's 128 MiB chunk limit: 36 MiB at 36k, 48 MiB at
+48k, 72 MiB at 72k). Decode and captured calls are unchanged. `EXL3_QSA_LOGITS_BUFFER=0` turns it off.
+
+**Octave exact-window tables** (`exl3rocm/octave.py`). With an Octave KV cache, every QSA layer keeps fp16 shadow
+tables sized upstream for 256 sequences, ~36 MiB per layer whatever the context; the module sizes them by
+`max_num_seqs` (details and switches in [Octave KV cache](#octave-kv-cache)).
+
+**Cached-memory trim** (`plugin.py`, off by default). Without expandable segments (see below), memory freed after
+long prefills stays in the caching allocator. `EXL3_TRIM_CACHED_MB=<MiB>` releases it after any step that leaves
+more than that much cached but unused. It used to default to 256. With the QSA buffer, reserved memory no longer
+grows with context, and each trim had a cost: after a trim, every later prefill step left another 4 MiB of VRAM
+outside the torch allocator (+390 MiB over two 48k prefills). No HSA allocation call is involved and the cause is
+unknown. Trimming also cost 4% prefill at 21k.
 
 ## Findings
 
@@ -203,9 +216,75 @@ small batches through the fork's multi-row GEMV is affected the same way.
   and vision profiles pass `--compilation-config '{"cudagraph_capture_sizes":[1]}'` (56 MiB less graph memory). The
   MTP profile keeps vLLM's sizes, since its verify steps run several rows.
 - `TORCH_BLAS_PREFER_HIPBLASLT=0` saved no memory and slowed decode.
-- `octave_k3v4` KV holds more tokens per byte (78,336 tokens in a 576 MiB pool, vs 41,672 for fp8) but peaked higher
-  (a 45k-token prompt at a 49k context crossed the 15,900 MiB card limit the test watchdog enforces) and decoded slower
-  (48-73 tok/s over two runs, vs 77-81 tok/s for fp8). fp8 is the default.
+- A first `octave_k3v4` attempt (2026-12-06, before the table sizing and the QSA buffer) crossed the 15,900 MiB
+  watchdog line with a 45k-token prompt at 49k context and decoded at 48-73 tok/s. Octave is now the default KV
+  cache; see the next section for what changed.
+
+## Octave KV cache
+
+The profiles use vLLM main's Octave KV cache (`--kv-cache-dtype octave_k3v4`; upstream design notes in
+`vendor/vllm-main/docs/design/rocm_octave.md` after the build). It is part of vLLM, not of this plugin; the plugin
+only resizes two of its tables.
+
+**Format.** One 248-byte slot per token and KV head (3.88 bits per value). K is split into four 64-dim blocks,
+each rotated (random signs, then a Walsh-Hadamard transform) and scaled on its own: the block holding the 64
+rotary dims gets 4-bit codes, the three NoPE blocks 3-bit codes. V is rotated as one 256-dim block with 4-bit
+codes. The 3-bit codes index an eight-level codebook (hence the name). The format needs head size 256 with 64 rotary dims
+(`partial_rotary_factor = 0.25`), which is Qwen4's attention shape.
+
+**Why it works with QSA.** Qwen4's full-attention layers use QSA: an indexer scores the context and decode attends
+to a selected subset of positions. On RDNA4, vLLM's QSA backend for Qwen4 (`vllm/models/qwen4_exp/amd/qsa.py`) has
+native packed sparse-attention kernels that read the selected positions straight from the Octave cache, and its
+dense prefill kernels either stream the packed prefix or unpack it into a shared workspace, depending on chunk and
+prefix size. The cache never has to be kept at full precision. The kernels keep the most recent 64 and the first 4
+selected positions exact by reading them from fp16 shadow tables, so the local window and the attention sinks
+are not quantized.
+
+**Shadow tables and `octave.py`.** Upstream sizes those tables for 256 sequences: 16,384 window + 2,048 sink
+entries of `[kv_heads, 2 x head_dim]` fp16 per QSA layer, about 36 MiB per layer and 0.35-0.4 GiB over the 10
+attention layers plus the MTP layer, whatever the context length. They are direct-mapped by cache slot
+(`entry = slot & (entries - 1)`, valid while its tag matches), and upstream documents them as lossy by design: "a
+lost entry only means the token is read from the packed cache instead". `octave.py` wraps `Qwen4ExpQSAImpl.__init__`
+and sizes them by `max_num_seqs`: window 32 x 64 entries per sequence (at least 2,048), sinks 64 x 4 per sequence
+(at least 256), so 2,048 + 256 at one sequence. That keeps the last 64 tokens of a 1,024-token chunk collision-free.
+Measured at 48k: peak 302 MiB lower (15,207 to 14,905 MiB), decode and recall unchanged. `EXL3_OCTAVE_TABLES=0`
+keeps upstream's sizes; `EXL3_OCTAVE_WINDOW_ENTRIES` / `EXL3_OCTAVE_SINK_ENTRIES` set them (powers of two).
+
+**Measurements** (offline engine, one sequence, capture size 1, 32 MiB scratch limit; recall test: five
+four-digit codes hidden at 5-95% depth of a long prompt; "peak" is the server's own VRAM, card peak minus the
+desktop baseline; logs in `experiments/0030-vllm-main`):
+
+| run | KV pool | KV tokens | long prompt | peak | decode | prefill (long prompt) | recall | log |
+|---|---:|---:|---:|---:|---|---:|---|---|
+| fp8, 48k (before the memory round) | 672 MiB | 50,846 | 45,124 | 14,774 MiB | 72-73 tok/s | 1,504 tok/s | 5/5 | `oc_fp8_48k` |
+| Octave, 48k, upstream tables | 672 MiB | 90,624 | 45,124 | 15,207 MiB | 72 tok/s | 1,742 tok/s | 5/5 | `oc_octave_k3v4_48k` |
+| Octave, 48k, tables sized | 672 MiB | 90,624 | 45,124 | 14,905 MiB | 72 tok/s | 1,739 tok/s | 5/5 | `oc_k3v4_48k_tab_hc0` |
+| Octave, 80k, upstream tables | 600 MiB | 92,026 | (killed) | > 15,221 MiB | | | | `oc_k3v4_80k_cap` |
+| Octave, 88k, tables sized, no QSA buffer | 672 MiB | 103,915 | (killed) | > 15,119 MiB | | | | `oc_k3v4_88k`, `_notrim` |
+| Octave, 64k, no QSA buffer | 550 MiB | 78,643 | 62,140 | 14,854-14,884 MiB | 71-72 tok/s | 1,719-1,732 tok/s | 5/5 | `oc_k3v4_64k`, `_b` |
+| `64k` profile | 480 MiB | 68,812 | 62,140 | **14,431 MiB** | 72 tok/s | 1,744 tok/s | 5/5 | `oc_64k_safe` |
+| `128k` profile | 900 MiB | 145,840 | 125,208 | **14,921 MiB** | 71-73 tok/s | 1,740 tok/s | 5/5 | `oc_k3v4_128k` |
+| `160k` profile (`EXL3_HC_EXL3=down`) | 1,150 MiB | 192,416 | 154,816 | **14,928 MiB** | 70-71 tok/s | 1,689 tok/s | 5/5 | `oc_k3v4_160k_hc` |
+| MTP-1, 32k, no QSA buffer | 384 MiB | 33,897 | 30,083 | 14,927 MiB | 86-91 tok/s | 1,656 tok/s | 5/5 | `oc_mtp1_32k` |
+| `mtp1-64k` profile (`down`) | 600 MiB | 69,905 | 62,140 | **14,815 MiB** | 80-85 tok/s | 1,638 tok/s | 5/5 | `oc_mtp1_64k` |
+
+The 80k and 88k runs were stopped by the test watchdog (card VRAM over 15,900 MiB) during the long prompt's
+prefill. At 88k the QSA indexer's per-step logits (fp32, `[1,024, context / 4]`, 86 MiB per call at 88k) kept
+mapping new allocator segments, which is what the [QSA logits buffer](#plugin-pieces) fixed; with it, 128k and
+160k fit below the 88k run's peak. Rows marked "no QSA buffer" or "before the memory round" predate those
+changes; the profile rows use the memory-round defaults (QSA buffer, no trim, host-side sort and unique).
+
+**Quality.** The upstream design notes list Octave's quality evaluation (GSM8K, NLL over a 380k-token document)
+as TBD. The checks here are the recall test above (5/5 at every length up to 155k tokens) and spot checks:
+with greedy sampling, the short "why is the sky blue" answer is word for word the same as with fp8, and a
+summary of a 3.5k-token document is worded differently from the fp8 one but correct; chat, tool calls and an image
+request through the server (`vision-32k`) behaved normally.
+
+**Speed vs fp8.** Same harness, current defaults, 48k profile, back to back (`ab_fp8.log`, `ab_octave_k3v4.log`):
+fp8 decodes at 78-80 tok/s and Octave at 72.5-73 (about 8% slower), the same gap at a 23-token prompt as at 3.5k,
+so it is a fixed per-step cost of the Octave attention path rather than cache reads. Prefill is faster with Octave
+(1,642 vs 1,417 tok/s at 3.5k; 1,740 vs 1,504 at 45k). (An earlier side-by-side under the old defaults showed both
+at 72-73: the cached-memory trim slowed fp8 then.) The `fp8-48k` profile is there for 8-bit KV.
 
 ## Memory
 
@@ -224,40 +303,95 @@ Measured:
 | CUDA/HIP graph capture (vLLM's default sizes) | 0.28 GiB; 56 MiB less with capture size 1 only |
 | startup with a warm page cache (server start to `Application startup complete`) | ~30 s |
 
-**Memory outside the torch allocator.** About 0.9 GiB of the server's VRAM is not in torch's allocator. It breaks
-down into the HIP context and code objects (~300 MiB), allocations made during the first profiling pass (~300 MiB),
-GDN kernels' first-call allocations (~190 MiB), the `Exl3Experts` pointer tables and GEMV parameter blocks (~60 MiB)
-and ROCr's per-queue scratch (~140 MiB, now capped, see finding 7). The per-step spike that grows with context is
-two overlapping steps under async scheduling plus ~190-250 MiB of torch prefill temporaries; no non-torch buffer
-grows with context.
+**Memory outside the torch allocator.** About 0.6 GiB of the server's VRAM at steady state is not in torch's
+allocator. Most of it is GPU code objects that are loaded into VRAM when a kernel is first used, and they stay
+for the life of the process:
 
-16 GB profiles (`serve-qwen4.sh`; fp8 KV, one sequence, 1,024-token prefill chunks, no prefix caching, 32 MiB
-scratch limit). "Peak" is the server's own VRAM (card peak minus the desktop baseline) with the prompt shown.
+- libtorch_hip: 37 translation units, 233 MiB, before the changes below.
+- hipBLASLt: 90 MiB at vLLM's handle setup, about 20 MiB more on the first prefill GEMM. A plain process uses
+  the same amount.
+- exllamav3_ext: 27 MiB.
 
-| profile | context | KV pool | KV tokens | peak | decode | prefill |
+The rest is hipBLASLt workspaces (3 x 25 MiB), exllamav3_ext buffers (20 MiB), the `Exl3Experts` pointer tables and
+ROCr scratch (capped, see finding 7). These were found with an `LD_PRELOAD` shim over the HIP/HSA allocation and
+code-object APIs that logs Python stacks (`experiments/0030-vllm-main/allocshim/`). Three avoidable loads now run
+on the host or are skipped:
+
+| what | VRAM | change | switch |
+|---|---:|---|---|
+| MoE prefill path: `torch.argsort` + `bincount` of the expert assignments | ~65 MiB | numpy on the host; this path already synced once | `EXL3_MOE_HOST_SORT=0` |
+| PLE n-gram dedup: `torch.unique(return_inverse)` | ~37 MiB | `np.unique` on the host; same sync as before | `EXL3_PLE_HOST_UNIQUE=0` |
+| vLLM's sampler warmup with `logprobs=5, prompt_logprobs=1` (`torch.topk`) | 26 MiB | warmup without logprobs; loads only if a request asks for logprobs | `EXL3_WARMUP_LOGPROBS=1` |
+
+Together they cut loaded code objects from 377 to 296 MiB. The sampler's top-k/top-p sort (~64 MiB) is still
+loaded. vLLM only uses its Triton top-k/top-p kernel on CDNA3/4, so gfx1201 falls back to `torch.sort`.
+
+**Hyper-connection weights at EXL3 size** (`EXL3_HC_EXL3`, default `0`). The checkpoint stores the
+hyper-connection matrices as 8-bit EXL3; by default they are dequantized to fp16 (0.65 GiB).
+`EXL3_HC_EXL3=down` keeps `input_mix_weight_down` (256 of its 272 rows) as EXL3 and runs it with the fused-had
+GEMV plus a small Triton dot kernel for the 16 dense inject and pad rows, which are written in place into the
+merged output. The custom op `exl3rocm::linear_dense_tail` is graph-safe. Effect:
+
+- About 155 MiB less weight memory and 300 MiB lower peak.
+- Decode 3% slower (77-78 vs 80 tok/s), prefill 1.5% slower.
+- Rel err 4.7e-4 against the dequantized weights.
+- Greedy output differs by one or two words in the sky answer.
+
+The first version used a hipBLASLt GEMM for the tail rows (48 us per call) and cost 21-23% decode.
+`EXL3_HC_EXL3=all` also keeps `input_mix_weight_up` as EXL3. Its K=8 GEMV is 2x slower than the dense GEMM,
+costing about 9% decode.
+
+### 16 GB profiles
+
+`serve-qwen4.sh` (one sequence, 1,024-token prefill chunks, no prefix caching, 32 MiB scratch limit, capture size 1
+except MTP; memory-round plugin defaults). "Peak" is the server's own VRAM (card peak minus the desktop baseline,
+788 MiB) with the prompt shown. "Desktop allowance" is 15,900 MiB, the line the test watchdog enforced on the
+16,304 MiB card, minus the peak.
+
+| profile | KV cache | context | KV tokens | `EXL3_HC_EXL3` | peak | desktop allowance | decode | prefill |
+|---|---|---:|---:|---|---:|---:|---|---|
+| `64k` (default) | Octave, 480 MiB | 65,536 | 68,812 | `0` | **14,431 MiB** (62k prompt) | 1,469 MiB | 72 tok/s | 1,744 tok/s at 62k |
+| `128k` | Octave, 900 MiB | 131,072 | 145,840 | `0` | **14,921 MiB** (125k) | 979 MiB | 71-73 tok/s | 1,740 tok/s at 125k |
+| `160k` | Octave, 1,150 MiB | 163,840 | 192,416 | `down` | **14,928 MiB** (155k) | 972 MiB | 70-71 tok/s | 1,689 tok/s at 155k |
+| `mtp1-64k` | Octave, 600 MiB | 65,536 | 69,905 | `down` | **14,815 MiB** (62k) | 1,085 MiB | 80-85 tok/s (91 at 30k on a 32k run); mean acceptance length 1.80 | 1,638 tok/s at 62k |
+| `vision-32k` | Octave, 300 MiB | 32,768 | 35,498 | `down` | **14,810 MiB** (server, image request) | 1,090 MiB | ~70 tok/s through the server (300 tokens incl. prefill) | |
+| `fp8-48k` | fp8, 672 MiB | 49,152 | 50,846 | `0` | **14,545 MiB** (48.8k) | 1,355 MiB | 79-80 tok/s | 1,514 tok/s at 48.8k |
+
+`vision-32k` was measured through the OpenAI server (`srv_oc_vis32k_hc`): the image request named all three
+shapes and colors, and chat and tool calls worked. The 3.5k-token prefill runs at about 1.6k tok/s in every Octave
+profile (1,330-1,350 with fp8).
+
+Earlier fp8-only measurements (fp8 KV, same settings unless noted):
+
+| setting | context | KV pool | KV tokens | peak | decode | prefill |
 |---|---:|---:|---:|---:|---|---|
-| `36k` (default) | 36,864 | 576 MiB | 41,672 | **14,722 MiB** (34,893-token prompt) | 78-80 tok/s | 1,518 tok/s at 34.9k; 1,331-1,350 at 3.5k |
-| `48k` | 49,152 | 672 MiB | 50,846 | **14,954 MiB** (48,841-token prompt); 14,550 with 3.5k prompts | 70-80 tok/s; 78 through the server | 1,527 tok/s at 48.8k; ~1,350 at 3.5k |
-| `32k` | 32,768 | 512 MiB | 35,888 | 14,787 MiB (31,406-token prompt, measured before the scratch limit and capture sizes) | 79-80 tok/s | 1,480 tok/s at 31.4k |
-| `mtp1-16k` | 16,384 | 480 MiB | 18,311 | **14,872 MiB** (server, 3.5k prompts) | 83-90 tok/s offline, 82 through the server | ~1,330 tok/s at 3.5k |
-| `vision-16k` | 16,384 | 336 MiB | 18,904 | **15,085 MiB** (server, with an image) | 78 tok/s through the server | |
+| fp8, 36k | 36,864 | 576 MiB | 41,672 | 14,443 MiB (34,893-token prompt; 14,722 before memory round 3) | 78-81 tok/s | 1,514 tok/s at 34.9k; 1,331-1,350 at 3.5k |
+| fp8, 72k (offline) | 73,728 | 1,008 MiB | 82,944 | **14,901 MiB** (69,763-token prompt) | 79-80 tok/s | 1,514 tok/s at 69.8k |
+| fp8, 32k | 32,768 | 512 MiB | 35,888 | 14,787 MiB (31,406-token prompt, before the scratch limit and capture sizes) | 79-80 tok/s | 1,480 tok/s at 31.4k |
+| fp8, MTP-1, 16k | 16,384 | 480 MiB | 18,311 | 14,872 MiB (server, 3.5k prompts) | 83-90 tok/s offline, 82 through the server | ~1,330 tok/s at 3.5k |
+| fp8, vision, 16k | 16,384 | 336 MiB | 18,904 | 15,085 MiB (server, with an image) | 78 tok/s through the server | |
 
-The prefill figures are for the second long prompt after start; the first ran at 1.1-1.3k tok/s while kernels
-compiled. The `vision-16k` profile only fits while the desktop uses about 0.8 GiB of VRAM or less: one run next to a
-787 MiB desktop crossed the 15,900 MiB card limit the test harness enforces. Earlier measurements without the
-scratch limit: 40,960 tokens (640 MiB pool) peaked at 15,100 MiB and 57,344 tokens (800 MiB) at 15,321 MiB.
+With `EXL3_HC_EXL3=down`, the fp8 peaks are 14,135 MiB at 36k and 14,233 MiB at 48k, and decode runs at 77-78
+tok/s. Memory round 3 measurements were made offline (`offline_mem.py`, fp8, capture size 1, 788 MiB desktop). The
+prefill figures are for the second long prompt after start; the first ran at 1.1-1.3k tok/s while kernels
+compiled. Earlier measurements without the scratch limit: 40,960 tokens (640 MiB pool) peaked at 15,100 MiB and
+57,344 tokens (800 MiB) at 15,321 MiB.
 
 ## Open issues
 
-- **Vision accuracy.** Through the server, a test image with a red square and a blue circle was described with
-  both shapes right plus a green triangle that is not in the image, in all three runs. Whether that is the quant,
-  the image preprocessing or the plugin has not been checked.
-- **Context with vision or MTP.** Both only fit at 16k (MTP-2 at 8k). The memory outside the torch allocator is now
-  accounted for (above); what is left to win is mostly the first-profiling-pass and GDN first-call allocations.
+- **Octave quality beyond recall.** Upstream has not published a quality evaluation yet, and the checks here are a
+  recall test up to 155k tokens plus spot checks ([Octave KV cache](#octave-kv-cache)). A perplexity or task
+  benchmark against fp8 on this checkpoint is still to do. Octave decode is ~8% slower than fp8 (73 vs 78-80 tok/s, a fixed
+  per-step cost not yet profiled).
+- **Vision only at 32k.** The vision tower costs 0.84 GiB, so `vision-32k` is the largest vision profile measured;
+  it has been checked on one drawn test image (red square, blue circle, green triangle), described correctly.
+- **Concurrency and prefix caching.** The profiles run one sequence without prefix caching; neither has been
+  sized or validated for this model. The Octave tables would grow with `--max-num-seqs` (`octave.py`).
 - **torch.compile path.** vLLM main's default (torch.compile with piecewise graphs) still needs about 1 GiB more and
   was not investigated; the profiles use `VLLM_USE_BREAKABLE_CUDAGRAPH=1`.
-- **Concurrency and prefix caching.** The profiles run one sequence without prefix caching; neither has been
-  sized or validated for this model.
+- **Unexplained VRAM growth outside torch after `empty_cache`.** After `torch.cuda.empty_cache()` has released
+  segments, every later prefill step leaves about 4 MiB more VRAM outside torch, and it is never returned. The
+  cached-memory trim is off by default (`EXL3_TRIM_CACHED_MB=0`) for this reason; the cause is not known.
 - **Compressed storage** (finding 5): avoid it rather than fix it.
 
 ## Standalone exllamav3 path

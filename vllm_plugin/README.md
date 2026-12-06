@@ -69,25 +69,47 @@ builds bit for bit.
 
 ## Qwen4-35B-A3B on vLLM main (measured 2026-12-06/07)
 
-Profiles, flags and measurements are in `../serve-qwen4.sh` and [`docs/QWEN4.md`](../docs/QWEN4.md). Common flags:
-`--kv-cache-dtype fp8 --max-num-seqs 1 --no-enable-prefix-caching --max-num-batched-tokens 1024
---tokenizer-mode hf --reasoning-parser qwen4 --enable-auto-tool-choice --tool-call-parser qwen4`, with
-`VLLM_USE_BREAKABLE_CUDAGRAPH=1`, `EXL3_EXPANDABLE_SEGMENTS=0` and `HSA_SCRATCH_SINGLE_LIMIT=33554432`. Text
-profiles add `--language-model-only --compilation-config '{"cudagraph_capture_sizes":[1]}'` and
-`EXL3_TEXT_ONLY=1`: 36k (`--kv-cache-memory-bytes 603979776`, server peak 14,722 MiB, 78-80 tok/s), 48k
-(704643072, 14,954 MiB) and 32k (536870912). `mtp1-16k` uses `--speculative-config
-'{"method":"mtp","num_speculative_tokens":1}'` without the capture override (503316480, 14,872 MiB, 82-90 tok/s);
-`vision-16k` drops `--language-model-only` and sets `EXL3_TEXT_ONLY=0` (352321536, 15,085 MiB).
+Profiles, flags and measurements are in `../serve-qwen4.sh` and [`docs/QWEN4.md`](../docs/QWEN4.md#16-gb-profiles).
+Common flags: `--max-num-seqs 1 --no-enable-prefix-caching --max-num-batched-tokens 1024 --tokenizer-mode hf
+--reasoning-parser qwen4 --enable-auto-tool-choice --tool-call-parser qwen4`, with `VLLM_USE_BREAKABLE_CUDAGRAPH=1`,
+`EXL3_EXPANDABLE_SEGMENTS=0` and `HSA_SCRATCH_SINGLE_LIMIT=33554432`. Text profiles add `--language-model-only` and
+`EXL3_TEXT_ONLY=1`; all but the MTP profile add `--compilation-config '{"cudagraph_capture_sizes":[1]}'`.
+"Peak" is the server's own VRAM with a near-full prompt; the desktop allowance is 15,900 MiB minus it.
+
+| profile | KV flags | other flags / env | peak | decode |
+|---|---|---|---:|---|
+| `64k` (default) | `--kv-cache-dtype octave_k3v4 --max-model-len 65536 --kv-cache-memory-bytes 503316480` | | 14,431 MiB | 72 tok/s |
+| `128k` | `octave_k3v4`, `131072`, `943718400` | | 14,921 MiB | 71-73 tok/s |
+| `160k` | `octave_k3v4`, `163840`, `1205862400` | `EXL3_HC_EXL3=down` | 14,928 MiB | 70-71 tok/s |
+| `mtp1-64k` | `octave_k3v4`, `65536`, `629145600` | `--speculative-config '{"method":"mtp","num_speculative_tokens":1}'`, no capture override, `EXL3_HC_EXL3=down` | 14,815 MiB | 80-85 tok/s |
+| `vision-32k` | `octave_k3v4`, `32768`, `314572800` | no `--language-model-only`, `EXL3_TEXT_ONLY=0`, `EXL3_HC_EXL3=down` | 14,810 MiB | ~70 tok/s (server) |
+| `fp8-48k` | `fp8`, `49152`, `704643072` | | 14,545 MiB | 79-80 tok/s |
 
 Qwen4 switches (defaults in parentheses):
 - `EXL3_HOST_EMBEDDING` (auto: on for Qwen4): input embedding in pinned host memory, read through UVA (-966 MiB VRAM);
-- `EXL3_TRIM_CACHED_MB` (256): release allocator-cached memory above this after a step; 0 turns it off;
 - `EXL3_PLE_MMAP` (1): n-gram table from the checkpoint mmaps; 0 keeps vLLM's pinned table, which the plugin
   refuses to allocate unless `EXL3_ALLOW_PINNED_PLE=1` (it pins 38 GiB of host RAM);
+- `EXL3_PLE_HOST_UNIQUE` (1): dedup the step's n-gram ids with `np.unique` on the host instead of
+  `torch.unique` (saves ~37 MiB of GPU code objects; same host sync);
 - `EXL3_MOE_LARGE_M` (192): token count above which eager MoE steps use the batched reconstruct path;
+- `EXL3_MOE_HOST_SORT` (1): that path sorts and counts expert assignments with numpy on the host (saves ~65 MiB of
+  GPU code objects; the path already synced once);
 - `EXL3_ROWWISE_MAX` (4): linear layers on 2..N rows that the multi-row GEMV cannot take (it is `mul1`-only) run the
   single-row GEMV per row instead of reconstructing the fp16 weight; this is what makes MTP pay off on `mcg`
-  checkpoints.
+  checkpoints;
+- `EXL3_HC_EXL3` (0): `down` keeps the hyper-connection `input_mix_weight_down` as EXL3 (~300 MiB lower peak, ~3%
+  slower decode); `all` also keeps `input_mix_weight_up` (~9% slower decode); 0 dequantizes both to fp16;
+- `EXL3_QSA_LOGITS_BUFFER` (1): eager QSA indexer prefill writes its fp32 logits into one persistent buffer
+  (`max_num_batched_tokens x max_model_len / 4`, at most 128 MiB) instead of a new allocation per step, which kept
+  growing the allocator's reserved memory at long context;
+- `EXL3_OCTAVE_TABLES` (1): with an Octave KV cache, size the QSA layers' fp16 exact-window tables by
+  `max_num_seqs` (2,048 + 256 entries at one sequence instead of 16,384 + 2,048; -302 MiB peak) instead of
+  upstream's 256-sequence size; `EXL3_OCTAVE_WINDOW_ENTRIES` / `EXL3_OCTAVE_SINK_ENTRIES` (powers of two) set
+  the sizes directly;
+- `EXL3_WARMUP_LOGPROBS` (0): vLLM's sampler warmup without logprobs, so `torch.topk`'s code objects (26 MiB) only
+  load if a request asks for logprobs; 1 restores vLLM's warmup;
+- `EXL3_TRIM_CACHED_MB` (0, off): release allocator-cached memory above this many MiB after a step. Off by default
+  because after each `empty_cache` later prefill steps leave ~4 MiB more VRAM outside torch (docs/QWEN4.md).
 
 The kernel extension must include `patches/exl3-fork/0004-block-reduce-broadcast-lane0.patch`: without it the
 gated shared-expert merge is wrong on AMD and MoE outputs are 20-40% off (see `docs/QWEN4.md`, finding 1).
