@@ -1,0 +1,361 @@
+"""
+Routed-expert compute for an EXL3-quantized MoE layer, independent of vLLM.
+
+Backs Exl3MoEMethod.apply(): given hidden states x [M, H] fp16 and the router's
+topk_ids [M, k] int32 / topk_weights [M, k] fp32, return the weighted routed sum
+[M, H] fp16 (router weights applied, no shared expert).
+
+Each expert is three EXL3 tensors (gate [H -> I], up [H -> I], down [I -> H]),
+stored here as per-expert stacked, contiguous tensors so a weight loader can copy
+expert e into row e:
+
+    {gate,up}_trellis  int16 [E, H/16, I/16, 16*K]     {gate,up}_suh fp16 [E, H]   {gate,up}_svh fp16 [E, I]
+    down_trellis       int16 [E, I/16, H/16, 16*K]     down_suh      fp16 [E, I]   down_svh      fp16 [E, H]
+
+One EXL3 tensor computes y = had(had(x * suh) @ W_inner) * svh (had = 128-wide
+block Hadamard); the kernels do the transforms themselves, the codebook is a flag
+(mcg / mul1; the checkpoint's `mcg` tensor holds the multiplier constant, which
+the kernels hardcode), so nothing from the exllamav3 python package is needed.
+
+Two paths, both built only from kernels the fork runs on gfx1201:
+
+  small-M (any M, graph-safe, no host syncs, no scratch allocation):
+      tokens in chunks of T (T*k slots <= 128, the multi-matrix GEMV's limit);
+      per chunk: gather x per slot -> exl3_mgemm (m == 1 rows -> the plain-launch
+      multi-matrix GEMV, exl3_mgemv_rdna.hip) for gate+up in ONE launch when
+      2*T*k <= 128 (combined [gate | up] pointer table, indices [ids | ids + E]),
+      else two -> silu_mul -> exl3_mgemm down (fp32 out, one row per slot) ->
+      bmm with the fp32 router weights -> fp16 out.
+  large-M (eager prefill only; one host sync for the per-expert counts):
+      sort assignments by expert, group experts (count-sorted, bounded padding)
+      and run each group with the batched reconstruct tier: reconstruct_batch
+      (fp16 rotated-basis weights) + had_r_128_batch on the activations +
+      hgemm_batched, fp32 down output, index_add_ into an fp32 accumulator.
+      Taken when M > large_m_threshold and the stream is not capturing.
+
+The fused exl3_moe kernel is not used: the fork steers gfx120x away from it
+(rocm_py: fused_mode_buffers = None on gfx12), it is unvalidated on RDNA4, and its
+non-cooperative grid relies on co-residency for its barriers.
+"""
+from __future__ import annotations
+
+import torch
+
+import exllamav3_ext as ext
+
+# multi-matrix GEMV slot limit (exl3_mgemv_try_launch: bszm <= 128); beyond it
+# exl3_mgemm would fall back to the cooperative kernel, which we never want here
+MGEMV_MAX_SLOTS = 128
+
+
+def _ptr_table(t: torch.Tensor) -> torch.Tensor:
+    """[E] int64 device tensor of per-expert row addresses of a stacked [E, ...] tensor."""
+    assert t.is_contiguous()
+    step = t[0].numel() * t.element_size()
+    return t.data_ptr() + torch.arange(t.shape[0], dtype=torch.int64, device=t.device) * step
+
+
+class _SmallWorkspace:
+    """Scratch for the small-M path, shared by every layer with the same dims on a device
+    (layers run sequentially on one stream). Sized for one chunk; never reallocated."""
+
+    def __init__(self, device, H, I, top_k, chunk_tokens):
+        S = chunk_tokens * top_k                       # slots per chunk
+        S2 = min(2 * S, MGEMV_MAX_SLOTS)               # combined gate/up launch
+        f16, f32 = torch.float16, torch.float32
+        self.S, self.S2 = S, S2
+        self.xs = torch.empty((max(S, S2), 1, H), dtype=f16, device=device)
+        self.xs_had = torch.empty((max(S, S2), 1, H), dtype=f16, device=device)
+        self.gu = torch.empty((2 * S, 1, I), dtype=f16, device=device)      # [gate rows | up rows]
+        self.act = torch.empty((S, 1, I), dtype=f16, device=device)
+        self.act_had = torch.empty((S, 1, I), dtype=f16, device=device)
+        self.d = torch.empty((S, 1, H), dtype=f32, device=device)
+        self.o = torch.empty((chunk_tokens, 1, H), dtype=f32, device=device)
+        self.idx = torch.empty((1, max(S, S2)), dtype=torch.int64, device=device)
+        self.w = torch.empty((chunk_tokens, 1, top_k), dtype=f32, device=device)
+        # slot -> token (within chunk), and the doubled table for the combined launch
+        tok = torch.arange(chunk_tokens, device=device).repeat_interleave(top_k)
+        self.tok = tok
+        self.tok2 = {}
+        for T in range(1, S2 // (2 * top_k) + 1):
+            t = tok[:T * top_k]
+            self.tok2[T] = torch.cat([t, t]).contiguous()
+
+
+_workspaces: dict = {}
+
+
+class Exl3Experts:
+    """Routed experts of one EXL3 MoE layer. Construct (or `Exl3Experts.empty(...)`), fill
+    the stacked tensors in place, call finalize(), then forward(x, topk_ids, topk_weights).
+
+    Tensors must be filled with copy_ (pointer tables built by finalize() hold their
+    addresses); call finalize() again if any of them is replaced."""
+
+    def __init__(
+        self,
+        gate: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        up: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        down: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        K: tuple[int, int, int],
+        top_k: int,
+        codebook: tuple = ((True, False), (True, False), (True, False)),
+        max_tokens: int = 64,
+        large_m_threshold: int = 64,
+        act_limit: float = 0.0,
+        large_group_experts: int = 16,
+        large_group_rows: int = 8192,
+        large_pad_max: float = 1.1,
+    ):
+        """gate/up/down: (trellis, suh, svh) stacked per expert, shapes as in the module doc.
+        K: bits per weight of (gate, up, down). codebook: (mcg, mul1) per projection.
+        max_tokens: tokens per small-M chunk is min(max_tokens, 128 // top_k); the small-M
+        path handles any M by chunking, max_tokens only sizes the scratch.
+        large_m_threshold: M above this takes the host-sync batched path (eager only).
+        large_group_*: batched-path grouping (experts per group, padded rows per group,
+        padded/real row budget)."""
+        self.gate_trellis, self.gate_suh, self.gate_svh = gate
+        self.up_trellis, self.up_suh, self.up_svh = up
+        self.down_trellis, self.down_suh, self.down_svh = down
+        self.K_gate, self.K_up, self.K_down = (int(k) for k in K)
+        self.cb_gate, self.cb_up, self.cb_down = (tuple(bool(f) for f in cb) for cb in codebook)
+        self.top_k = int(top_k)
+        self.E = self.gate_trellis.shape[0]
+        self.H = self.gate_suh.shape[1]
+        self.I = self.gate_svh.shape[1]
+        self.device = self.gate_trellis.device
+        self.chunk_tokens = max(1, min(int(max_tokens), MGEMV_MAX_SLOTS // self.top_k))
+        self.large_m_threshold = int(large_m_threshold)
+        self.act_limit = float(act_limit)
+        self.large_group_experts = int(large_group_experts)
+        self.large_group_rows = int(large_group_rows)
+        self.large_pad_max = float(large_pad_max)
+        self._finalized = False
+
+    @classmethod
+    def empty(cls, num_experts, hidden, intermediate, K, top_k, device, **kw) -> "Exl3Experts":
+        """Allocate uninitialized stacked tensors for a weight loader to fill by expert index."""
+        E, H, I = num_experts, hidden, intermediate
+        Kg, Ku, Kd = K
+
+        def proj(k, n, KK):
+            return (torch.empty((E, k // 16, n // 16, 16 * KK), dtype=torch.int16, device=device),
+                    torch.empty((E, k), dtype=torch.float16, device=device),
+                    torch.empty((E, n), dtype=torch.float16, device=device))
+
+        return cls(proj(H, I, Kg), proj(H, I, Ku), proj(I, H, Kd), K, top_k, **kw)
+
+    def tensors(self) -> dict[str, torch.Tensor]:
+        return {f"{p}_{t}": getattr(self, f"{p}_{t}")
+                for p in ("gate", "up", "down") for t in ("trellis", "suh", "svh")}
+
+    # ------------------------------------------------------------------------------------
+    def finalize(self, warmup: bool = True):
+        E, H, I = self.E, self.H, self.I
+        tc = self.top_k
+        assert H % 128 == 0 and I % 128 == 0, "EXL3 dims must be multiples of 128"
+        assert 1 <= tc <= MGEMV_MAX_SLOTS // 2
+        for p, k, n, KK in (("gate", H, I, self.K_gate), ("up", H, I, self.K_up), ("down", I, H, self.K_down)):
+            tr, su, sv = (getattr(self, f"{p}_{t}") for t in ("trellis", "suh", "svh"))
+            assert 1 <= KK <= 8, f"{p}: K={KK} outside 1..8"
+            assert tr.dtype == torch.int16 and tuple(tr.shape) == (E, k // 16, n // 16, 16 * KK), \
+                f"{p}_trellis {tuple(tr.shape)} {tr.dtype}"
+            assert su.dtype == torch.float16 and tuple(su.shape) == (E, k), f"{p}_suh {tuple(su.shape)}"
+            assert sv.dtype == torch.float16 and tuple(sv.shape) == (E, n), f"{p}_svh {tuple(sv.shape)}"
+            for t in (tr, su, sv):
+                assert t.is_contiguous() and t.device == self.device
+        for cb in (self.cb_gate, self.cb_up, self.cb_down):
+            assert not (cb[0] and cb[1]), "mcg and mul1 are exclusive"
+
+        # pointer tables, [E] int64 (combined gate/up: [2E], gate first)
+        self.ptr = {p: tuple(_ptr_table(getattr(self, f"{p}_{t}")) for t in ("trellis", "suh", "svh"))
+                    for p in ("gate", "up", "down")}
+        self.gu_fusable = (self.K_gate == self.K_up and self.cb_gate == self.cb_up)
+        self.ptr_gu = tuple(torch.cat([g, u]).contiguous() for g, u in zip(self.ptr["gate"], self.ptr["up"]))
+
+        key = (self.device, H, I, tc, self.chunk_tokens)
+        ws = _workspaces.get(key)
+        if ws is None:
+            ws = _workspaces[key] = _SmallWorkspace(self.device, H, I, tc, self.chunk_tokens)
+        self.ws = ws
+        self._finalized = True
+
+        if warmup:
+            # first mgemv call allocates the extension's per-device parameter block (a
+            # cudaMalloc, which must not happen under graph capture)
+            x = torch.zeros((1, H), dtype=torch.float16, device=self.device)
+            ids = torch.arange(tc, dtype=torch.int32, device=self.device).view(1, tc) % E
+            w = torch.full((1, tc), 1.0 / tc, dtype=torch.float32, device=self.device)
+            self.forward(x, ids, w)
+            if self.chunk_tokens * tc * 2 > MGEMV_MAX_SLOTS:
+                n = self.chunk_tokens
+                self.forward(x.expand(n, H).contiguous(), ids.expand(n, tc).contiguous(),
+                             w.expand(n, tc).contiguous())
+        return self
+
+    # ------------------------------------------------------------------------------------
+    def forward(self, x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor,
+                out: torch.Tensor | None = None, path: str = "auto") -> torch.Tensor:
+        """x [M, H] fp16, topk_ids [M, k] int (int32 or int64), topk_weights [M, k] float.
+        Returns [M, H] fp16 (written into `out` if given, else freshly allocated).
+        path: "auto" | "small" | "large" (large is refused while a graph is capturing)."""
+        assert self._finalized, "call finalize() after loading"
+        M = x.shape[0]
+        if out is None:
+            out = torch.empty((M, self.H), dtype=torch.float16, device=x.device)
+        if M == 0:
+            return out
+        if x.dtype != torch.float16:
+            x = x.to(torch.float16)
+        x = x.contiguous()
+        if path == "auto":
+            path = "large" if M > self.large_m_threshold else "small"
+        if path == "large" and torch.cuda.is_current_stream_capturing():
+            path = "small"
+        if path == "large":
+            self._forward_large(x, topk_ids, topk_weights, out)
+        else:
+            T = self.chunk_tokens
+            for c0 in range(0, M, T):
+                c1 = min(c0 + T, M)
+                self._chunk_small(x[c0:c1], topk_ids[c0:c1], topk_weights[c0:c1], out[c0:c1])
+        return out
+
+    __call__ = forward
+
+    # ------------------------------------------------------------------------------------
+    def _chunk_small(self, x, ids, w, out):
+        ws, k, E, H, I = self.ws, self.top_k, self.E, self.H, self.I
+        T = x.shape[0]
+        S = T * k
+        mcg_g, mul1_g = self.cb_gate
+        mcg_u, mul1_u = self.cb_up
+        mcg_d, mul1_d = self.cb_down
+        ids_flat = ids.reshape(1, S)
+        idx = ws.idx
+
+        if self.gu_fusable and 2 * S <= MGEMV_MAX_SLOTS:
+            # gate + up in one multi-matrix GEMV: slots [0, S) gate, [S, 2S) up
+            idx[:, :S].copy_(ids_flat)
+            torch.add(ids_flat, E, out=idx[:, S:2 * S])
+            if T == 1:
+                A = x.view(1, 1, H)                    # bszm_in == 1: every slot reads row 0
+                A_had = ws.xs_had[:2 * S]
+            else:
+                torch.index_select(x, 0, ws.tok2[T], out=ws.xs[:2 * S].view(2 * S, H))
+                A, A_had = ws.xs[:2 * S], ws.xs_had[:2 * S]
+            gu = ws.gu[:2 * S]
+            ext.exl3_mgemm(A, self.ptr_gu[0], gu, self.ptr_gu[1], A_had, self.ptr_gu[2],
+                           idx[:, :2 * S], None, self.K_gate, -1, mcg_g, mul1_g, -1, -1, 0)
+            g, u = gu[:S], gu[S:2 * S]
+        else:
+            idx[:, :S].copy_(ids_flat)
+            if T == 1:
+                A = x.view(1, 1, H)
+            else:
+                torch.index_select(x, 0, ws.tok[:S], out=ws.xs[:S].view(S, H))
+                A = ws.xs[:S]
+            A_had = ws.xs_had[:S]
+            g, u = ws.gu[:S], ws.gu[S:2 * S]
+            pg, pu = self.ptr["gate"], self.ptr["up"]
+            ext.exl3_mgemm(A, pg[0], g, pg[1], A_had, pg[2], idx[:, :S], None,
+                           self.K_gate, -1, mcg_g, mul1_g, -1, -1, 0)
+            ext.exl3_mgemm(A, pu[0], u, pu[1], A_had, pu[2], idx[:, :S], None,
+                           self.K_up, -1, mcg_u, mul1_u, -1, -1, 0)
+
+        act = ws.act[:S]
+        ext.silu_mul(g, u, act, self.act_limit)
+        d = ws.d[:S]
+        pd = self.ptr["down"]
+        ext.exl3_mgemm(act, pd[0], d, pd[1], ws.act_had[:S], pd[2], idx[:, :S], None,
+                       self.K_down, -1, mcg_d, mul1_d, -1, -1, 0)
+        # weighted sum over the k slots of each token, fp32
+        wv = ws.w[:T]
+        wv.view(T, k).copy_(w)
+        o = ws.o[:T]
+        torch.bmm(wv, d.view(T, k, H), out=o)
+        out.copy_(o.view(T, H))
+
+    # ------------------------------------------------------------------------------------
+    def _forward_large(self, x, ids, w, out):
+        """Eager prefill: one host sync (per-expert counts), batched reconstruct tier."""
+        M, H, I, E, k = x.shape[0], self.H, self.I, self.E, self.top_k
+        dev = x.device
+        flat = ids.reshape(-1).to(torch.int64)
+        A = flat.numel()
+        order = torch.argsort(flat, stable=True)
+        counts = torch.bincount(flat, minlength=E)
+        # sentinel-extended sorted assignment tables: pads read token M (a zero row) with
+        # weight 0 and land in the accumulator's sink row M
+        tok_ext = torch.empty(A + 1, dtype=torch.int64, device=dev)
+        torch.div(order, k, rounding_mode="floor", out=tok_ext[:A])
+        tok_ext[A] = M
+        w_ext = torch.zeros(A + 1, dtype=torch.float32, device=dev)
+        w_ext[:A] = w.reshape(-1).to(torch.float32)[order]
+        x_ext = torch.zeros((M + 1, H), dtype=torch.float16, device=dev)
+        x_ext[:M] = x
+        acc = torch.zeros((M + 1, H), dtype=torch.float32, device=dev)
+
+        cl = counts.tolist()                           # host sync
+        starts, s = [], 0
+        for c in cl:
+            starts.append(s)
+            s += c
+        for grp in self._plan_groups([e for e in range(E) if cl[e] > 0], cl):
+            self._run_group(grp, [starts[e] for e in grp], [cl[e] for e in grp],
+                            x_ext, tok_ext, w_ext, acc, A)
+        out.copy_(acc[:M])
+
+    def _plan_groups(self, experts, cl):
+        order = sorted(experts, key=lambda e: -cl[e])
+        groups, cur, cmax, real = [], [], 0, 0
+        for e in order:
+            c = cl[e]
+            if cur:
+                nb = len(cur) + 1
+                if (nb > self.large_group_experts or nb * cmax > self.large_group_rows
+                        or nb * cmax > self.large_pad_max * (real + c)):
+                    groups.append(cur)
+                    cur = []
+            if not cur:
+                cmax, real = c, 0
+            cur.append(e)
+            real += c
+        if cur:
+            groups.append(cur)
+        return groups
+
+    def _run_group(self, grp, starts, counts, x_ext, tok_ext, w_ext, acc, A):
+        H, I = self.H, self.I
+        dev = x_ext.device
+        B, cmax = len(grp), max(counts)
+        R = B * cmax
+        meta = torch.tensor([grp, starts, counts], dtype=torch.int64).to(dev, non_blocking=True)
+        ids_d = meta[0]
+        ar = torch.arange(cmax, device=dev)
+        src = meta[1].unsqueeze(1) + ar.unsqueeze(0)
+        src = torch.where(ar.unsqueeze(0) < meta[2].unsqueeze(1), src, A).view(-1)
+        tok = tok_ext.index_select(0, src)
+        wv = w_ext.index_select(0, src)
+        xs = x_ext.index_select(0, tok)                                   # [R, H]
+
+        def proj(xin, p, n, K, cb, out_dtype, W):
+            # xin [R, k] fp16 (unrotated) -> [R, n]: had(xin * suh) @ W_inner, then had(.) * svh
+            tr_p, _, _ = self.ptr[p]
+            ext.reconstruct_batch(W, tr_p.index_select(0, ids_d), K, cb[0], cb[1])
+            xh = torch.empty_like(xin)
+            ext.had_r_128_batch(xin, xh, getattr(self, f"{p}_suh"), None, ids_d, cmax, 1.0)
+            y = torch.empty((B, cmax, n), dtype=out_dtype, device=dev)
+            ext.hgemm_batched(xh.view(B, cmax, -1), W, y)
+            y2 = y.view(R, n)
+            ext.had_r_128_batch(y2, y2, None, getattr(self, f"{p}_svh"), ids_d, cmax, 1.0)
+            return y2
+
+        Wbuf = torch.empty(B * H * I, dtype=torch.float16, device=dev)
+        W = Wbuf.view(B, H, I)
+        g = proj(xs, "gate", I, self.K_gate, self.cb_gate, torch.float16, W)
+        u = proj(xs, "up", I, self.K_up, self.cb_up, torch.float16, W)
+        ext.silu_mul(g, u, u, self.act_limit)
+        d = proj(u, "down", H, self.K_down, self.cb_down, torch.float32, Wbuf.view(B, I, H))
+        d.mul_(wv.unsqueeze(1))
+        acc.index_add_(0, tok, d)

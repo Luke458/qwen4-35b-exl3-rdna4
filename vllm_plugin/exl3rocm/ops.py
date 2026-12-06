@@ -24,6 +24,11 @@ GEMM_MAX_ROWS = int(os.environ.get("EXL3_GEMM_MAX_ROWS", "1"))
 RECON_SLICE_N = int(os.environ.get("EXL3_RECON_SLICE_N", "17408"))
 # rows 2..MR_MAX use the multi-row GEMV when the extension has it (patch 0002)
 MR_MAX = int(os.environ.get("EXL3_MR_MAX", "16"))
+# rows 2..ROWWISE_MAX the multi-row GEMV cannot take (it is mul1-only: mcg checkpoints such as
+# Qwen4-35B-A3B) run the m=1 GEMV once per row instead of reconstructing the fp16 weight. MTP-1
+# verify (M=2) otherwise reconstructed every projection and the 248k-row lm_head each step
+# (41-49 tok/s vs ~80 without MTP). Each row is bitwise equal to the m=1 decode path.
+ROWWISE_MAX = int(os.environ.get("EXL3_ROWWISE_MAX", "4"))
 
 
 def _has_mr(E):
@@ -83,6 +88,10 @@ def exl3_linear(x: torch.Tensor, trellis: torch.Tensor, suh: torch.Tensor, svh: 
     elif M <= MR_MAX and _has_mr(E) and E.exl3_gemv_mr_supported(M, k, n, K, mcg, mul1):
         # decode-once multi-row GEMV: each row bitwise == the m=1 GEMV (spec-decode verify)
         E.exl3_gemv_mr(x2, trellis, y, suh, torch.empty_like(x2), svh, K, mcg, mul1)
+    elif M <= ROWWISE_MAX:
+        xh = torch.empty_like(x2)
+        for r in range(M):
+            E.exl3_gemm(x2[r:r + 1], trellis, y[r:r + 1], suh, xh[r:r + 1], svh, -1, mcg, mul1, 0)
     else:
         xh = torch.empty_like(x2)
         E.had_r_128(x2, xh, suh, None, 1.0)
@@ -168,6 +177,11 @@ def exl3_linear_groups(x: torch.Tensor, trellis: list[torch.Tensor], suh: list[t
             n0 += sum(widths[i:j])
             i = j
         return y.view(*x.shape[:-1], n0)
+    if M <= ROWWISE_MAX:  # see ROWWISE_MAX: the m=1 path (grouped mgemm or per-group GEMV) per row
+        for r in range(M):
+            y[r:r + 1].copy_(exl3_linear_groups(x2[r:r + 1], trellis, suh, svh, K, mcg, mul1,
+                                                ptrs_trellis, ptrs_suh, ptrs_svh).view(1, -1))
+        return y.view(*x.shape[:-1], sum(widths))
     n0 = 0
     for t, su, sv, kk, w in zip(trellis, suh, svh, K, widths):
         y[:, n0:n0 + w].copy_(exl3_linear(x2, t, su, sv, kk, mcg, mul1))

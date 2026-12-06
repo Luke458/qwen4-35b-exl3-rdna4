@@ -41,8 +41,37 @@ FUSED = {
     "in_proj_qkvz": ["in_proj_qkv", "in_proj_z"],
     "in_proj_ba": ["in_proj_b", "in_proj_a"],
     "qkv": ["q_proj", "k_proj", "v_proj"],          # vision attention (language uses qkv_proj)
+    "kv_proj": ["key_proj", "value_proj"],          # Qwen4 PLE layer
 }
 QKV_IDS = {"q": 0, "k": 1, "v": 2}
+# checkpoint dtype of each EXL3 tensor; the 0-size load targets use it (vLLM warns on a dtype mismatch)
+_EXL3_PARAM_DTYPES = {"trellis": torch.int16, "suh": torch.float16, "svh": torch.float16,
+                      "mul1": torch.int32, "mcg": torch.int32}
+
+# Qwen3.5 modules whose classes get patched. On ROCm vLLM main builds the eager copies under
+# vllm.models.qwen3_5.amd (the registry points at vllm.models.qwen3_5, which picks amd/); 0.28 and
+# other platforms use the vllm.model_executor.models ones.
+_QWEN3_5_MODEL_MODULES = ("vllm.models.qwen3_5.amd.model", "vllm.model_executor.models.qwen3_5")
+_QWEN3_5_MTP_MODULES = ("vllm.models.qwen3_5.amd.mtp", "vllm.model_executor.models.qwen3_5_mtp")
+# MTP drafters that get the placeholder / pruned-draft-head hooks (Qwen4: ROCm build only)
+_MTP_MODULES = _QWEN3_5_MTP_MODULES + ("vllm.models.qwen4_exp.amd.mtp",)
+_MTP_CLASSES = ("Qwen3_5MTP", "Qwen3_5MoeMTP", "Qwen4ExpMTP")
+
+
+def _qwen3_5_classes(modules, names):
+    """Every distinct class called one of `names` in any of `modules`; missing modules / names are skipped."""
+    import importlib
+    found = []
+    for mod_name in modules:
+        try:
+            mod = importlib.import_module(mod_name)
+        except Exception:
+            continue
+        for name in names:
+            cls = getattr(mod, name, None)
+            if isinstance(cls, type) and cls not in found:
+                found.append(cls)
+    return found
 
 
 def _norm_key(k: str) -> str:
@@ -87,7 +116,9 @@ class Exl3Config(QuantizationConfig):
         self.codebook = codebook
         self.modules: dict[str, tuple[int, int, int]] = {}
         self.fp8_embedding = False
+        self.host_embedding = False
         self.embed_shape = None
+        self.num_hidden_layers = None
 
     def __repr__(self):
         return f"Exl3Config(codebook={self.codebook}, modules={len(self.modules)})"
@@ -116,8 +147,25 @@ class Exl3Config(QuantizationConfig):
         self.modules, dtypes, shapes = _read_checkpoint_layout(model_name)
         emb = [n for n, dt in dtypes.items() if n.endswith("embed_tokens.weight") and dt == "F8_E4M3"
                and "visual" not in n.split(".")]
-        self.fp8_embedding = len(emb) == 1
+        self.fp8_embedding = len(emb) == 1 and os.environ.get("EXL3_FP8_EMBEDDING", "1") != "0"
         self.embed_shape = shapes[emb[0]] if self.fp8_embedding else None
+        tc = hf_config.get_text_config() if hf_config is not None and hasattr(hf_config, "get_text_config") \
+            else hf_config
+        # Input embedding in pinned host memory, read by the GPU through UVA (HostEmbeddingMethod).
+        # EXL3_HOST_EMBEDDING=1/0 forces it; default on for Qwen4 (0.95 GiB fp16 that 16 GB cannot spare).
+        host = os.environ.get("EXL3_HOST_EMBEDDING", "auto")
+        if not self.fp8_embedding and (host == "1" or (host == "auto" and hasattr(tc, "ple_layer_ids"))):
+            emb = [n for n in dtypes if n.endswith("embed_tokens.weight") and "visual" not in n.split(".")
+                   and not n.startswith("mtp.")]
+            if len(emb) == 1:
+                self.host_embedding, self.embed_shape = True, shapes[emb[0]]
+        self.num_hidden_layers = getattr(tc, "num_hidden_layers", None)
+        # Qwen4 checkpoints carry "seed": null; vLLM's ROCm PLE layer does int(getattr(config, "seed", 1234)).
+        # The seed only derives the PLE layer_multipliers, which the checkpoint stores and loading overwrites.
+        for c in {id(x): x for x in (hf_config, tc) if x is not None}.values():
+            if hasattr(c, "ple_layer_ids") or getattr(c, "model_type", "").startswith("qwen4"):
+                if getattr(c, "seed", 1234) is None:
+                    c.seed = 1234
         # EXL3 pads linear widths to a multiple of 128 (vision MLP: 4304 -> 4352, with zero-padded
         # weights and biases); exllamav3 runs the padded width end to end (fc1 out -> fc2 in), so
         # build vLLM's vision MLP at the stored width too.
@@ -127,15 +175,25 @@ class Exl3Config(QuantizationConfig):
             logger.info("exl3rocm: vision intermediate_size %d -> %d (EXL3 padded width)",
                         vc.intermediate_size, fc1[2])
             vc.intermediate_size = fc1[2]
-        logger.info("exl3rocm: %d EXL3 modules (%d in MTP head), fp8 input embedding: %s", len(self.modules),
-                    sum(1 for k in self.modules if k.startswith("mtp.")), self.fp8_embedding)
+        logger.info("exl3rocm: %d EXL3 modules (%d in MTP head), fp8 input embedding: %s, host input embedding: %s",
+                    len(self.modules), sum(1 for k in self.modules if k.startswith("mtp.")), self.fp8_embedding,
+                    self.host_embedding)
+
+    def _key(self, prefix: str) -> str:
+        """Checkpoint module key of a vLLM prefix. Qwen4's MTP layers are built as
+        mtp.layers.<num_hidden_layers + i> but stored as mtp.layers.<i>."""
+        key = _norm_key(prefix)
+        m = re.match(r"mtp\.layers\.(\d+)\.(.*)$", key)
+        if m and self.num_hidden_layers and int(m.group(1)) >= self.num_hidden_layers:
+            key = f"mtp.layers.{int(m.group(1)) - self.num_hidden_layers}.{m.group(2)}"
+        return key
 
     def _groups_for(self, prefix: str):
         """Checkpoint members of the (possibly fused) vLLM module at `prefix`, as
         [(member_key, K, k, n)], or None when the module is not EXL3 (e.g. in_proj_ba)."""
         # vision tower: proj / linear_fc1 / linear_fc2 / merger are EXL3; attn.qkv is the 6-bit
         # q/k/v groups (FUSED "qkv"), or unquantized bf16 with EXL3_VISION_QKV_BF16=1.
-        key = _norm_key(prefix)
+        key = self._key(prefix)
         if key.endswith(".attn.qkv") and key.startswith("visual.") and os.environ.get("EXL3_VISION_QKV_BF16") == "1":
             return None
         base, _, leaf = key.rpartition(".")
@@ -146,17 +204,52 @@ class Exl3Config(QuantizationConfig):
         assert all(f is not None for f in found), f"exl3rocm: partially quantized fused module {prefix}"
         return [(m, *f) for m, f in zip(members, found)]
 
+    def _experts_K(self, prefix: str, num_experts: int):
+        """(K_gate, K_up, K_down) of the routed experts at `prefix` (checkpoint experts.E.{gate,up,down}_proj),
+        or None when they are not EXL3. Exl3Experts runs one K per projection, so it must be uniform."""
+        key = self._key(prefix)
+        Ks = []
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            found = {self.modules.get(f"{key}.{e}.{proj}") for e in range(num_experts)}
+            if found == {None}:
+                return None
+            assert None not in found, f"exl3rocm: {key}: some experts' {proj} are not EXL3"
+            kset = {f[0] for f in found}
+            assert len(kset) == 1, f"exl3rocm: {key}.*.{proj} mixes bitrates {sorted(kset)}"
+            Ks.append(kset.pop())
+        return tuple(Ks)
+
+    def get_checkpoint_weight_mapper(self):
+        # Qwen4 builds its hyper-connection projections with quant_config=None (one merges EXL3 with
+        # dense bf16 rows), so their EXL3 groups become dense fp16 weights in the checkpoint stream.
+        # AutoWeightsLoader.load_weights runs weights_transforms before every name mapping, so the
+        # model's own stacked rules then place the dense weight; the transform is idempotent because
+        # nested loaders (ConditionalGeneration -> CausalLM) each apply this mapper.
+        from vllm.model_executor.models.utils import WeightsMapper
+        mapper = QuantizationConfig.get_checkpoint_weight_mapper()
+        if any("hyper_connection.input_mix_weight_" in k for k in self.modules):
+            from .qwen4 import dequant_hc_weights
+            mapper = mapper | WeightsMapper(weights_transforms=[dequant_hc_weights])
+        return mapper
+
     def get_quant_method(self, layer: torch.nn.Module, prefix: str):
         if _BUILDING_DRAFTER["on"] and isinstance(layer, VocabParallelEmbedding) \
                 and os.environ.get("EXL3_DRAFTER_PLACEHOLDERS", "1") != "0":
-            return SharedPlaceholderMethod()     # embed_tokens and lm_head: vLLM shares the target's
+            return SharedPlaceholderMethod(self)  # embed_tokens and lm_head: vLLM shares the target's
+        from vllm.model_executor.layers.fused_moe import RoutedExperts
+        if isinstance(layer, RoutedExperts):
+            K = self._experts_K(prefix, layer.moe_config.num_logical_experts)
+            return None if K is None else Exl3MoEMethod(self, layer.moe_config, K)
         if isinstance(layer, (LinearBase, ParallelLMHead)):
             groups = self._groups_for(prefix)
             if groups is None:
                 return UnquantizedLinearMethod() if isinstance(layer, LinearBase) else None
             return Exl3LinearMethod(self, groups)
-        if isinstance(layer, VocabParallelEmbedding) and self.fp8_embedding and prefix.endswith("embed_tokens"):
-            return Fp8EmbeddingMethod()
+        if isinstance(layer, VocabParallelEmbedding) and prefix.endswith("embed_tokens"):
+            if self.host_embedding:
+                return HostEmbeddingMethod()
+            if self.fp8_embedding:
+                return Fp8EmbeddingMethod()
         return None
 
 
@@ -167,12 +260,21 @@ class SharedPlaceholderMethod(QuantizeMethodBase):
     memory (~2 GiB transient here: 1.18 GiB fp8 embedding, 0.64 GiB lm_head, 0.21 GiB draft head).
     Registers a 0-size weight whose loader discards the checkpoint tensor; any use raises."""
 
+    def __init__(self, config: Exl3Config | None = None):
+        self.config = config
+
     def create_weights(self, layer, input_size_per_partition, output_partition_sizes, input_size,
                        output_size, params_dtype, **extra_weight_attrs):
-        # the names the checkpoint provides: EXL3 lm_head tensors, or a plain embedding weight
-        names = ("trellis", "suh", "svh", "mul1") if isinstance(layer, ParallelLMHead) else ("weight",)
-        for name in names:
-            w = Parameter(torch.empty(0, dtype=torch.float16), requires_grad=False)
+        # the names the checkpoint provides: EXL3 lm_head tensors, or a plain embedding weight (only routed
+        # here when the fp8 embedding hook injected the config). Checkpoint dtypes: vLLM warns on a mismatch.
+        if isinstance(layer, ParallelLMHead):
+            codebook = self.config.codebook if self.config is not None else "mul1"
+            names = {n: _EXL3_PARAM_DTYPES[n] for n in ("trellis", "suh", "svh", codebook) if n in _EXL3_PARAM_DTYPES}
+        else:
+            fp8 = self.config is not None and self.config.fp8_embedding
+            names = {"weight": torch.float8_e4m3fn if fp8 else params_dtype}
+        for name, dtype in names.items():
+            w = Parameter(torch.empty(0, dtype=dtype), requires_grad=False)
             w.weight_loader = lambda *a, **kw: None
             layer.register_parameter(name, w)
         layer.exl3_placeholder = True
@@ -191,25 +293,26 @@ _BUILDING_DRAFTER = {"on": False}
 
 
 def _install_drafter_placeholder_hook():
-    try:
-        from vllm.model_executor.models import qwen3_5_mtp
-    except Exception:
-        return
-    for name in ("Qwen3_5MTP", "Qwen3_5MoeMTP"):
-        cls = getattr(qwen3_5_mtp, name, None)
-        if cls is None or getattr(cls, "_exl3_placeholder_hook", False):
-            continue
+    # markers sit on the functions, not the classes: a subclass that inherits a wrapped method must be
+    # skipped, one that overrides it must be wrapped (Qwen3_5MoeMTP.__init__ calls Qwen3_5MTP.__init__)
+    import functools
+    for cls in _qwen3_5_classes(_MTP_MODULES, _MTP_CLASSES):
         orig = cls.__init__
+        if getattr(orig, "_exl3_placeholder_hook", False):
+            continue
 
+        # functools.wraps keeps the keyword-only (vllm_config, prefix) signature visible: vLLM main's
+        # initialize_model inspects it and otherwise builds the model "old-style" without vllm_config
+        @functools.wraps(orig)
         def __init__(self, *a, orig=orig, **kw):
-            _BUILDING_DRAFTER["on"] = True
+            prev, _BUILDING_DRAFTER["on"] = _BUILDING_DRAFTER["on"], True
             try:
                 orig(self, *a, **kw)
             finally:
-                _BUILDING_DRAFTER["on"] = False
+                _BUILDING_DRAFTER["on"] = prev
 
+        __init__._exl3_placeholder_hook = True
         cls.__init__ = __init__
-        cls._exl3_placeholder_hook = True
 
 
 class Fp8EmbeddingMethod(QuantizeMethodBase):
@@ -231,6 +334,34 @@ class Fp8EmbeddingMethod(QuantizeMethodBase):
     def embedding(self, layer, input_):
         from . import ops  # noqa: F401
         return torch.ops.exl3rocm.fp8_embedding(layer.weight, input_)
+
+
+class HostEmbeddingMethod(QuantizeMethodBase):
+    """Input embedding kept in pinned host memory (0.95 GiB fp16 for Qwen4's 248320 x 2048 table) and
+    gathered by the GPU through a UVA view, as exllamav3 keeps it on the host. A step reads only its
+    tokens' rows over PCIe (4 KiB each), with no host sync, and the view's address is fixed, so the
+    lookup is safe inside captured graphs. The MTP drafter shares this module (has_own_embed_tokens=False)."""
+
+    requires_device_loading = False  # vLLM would otherwise move the table to the GPU for post-processing
+
+    def create_weights(self, layer, input_size_per_partition, output_partition_sizes, input_size,
+                       output_size, params_dtype, **extra_weight_attrs):
+        weight = Parameter(torch.empty(sum(output_partition_sizes), input_size_per_partition, dtype=params_dtype,
+                                       device="cpu", pin_memory=True), requires_grad=False)
+        set_weight_attrs(weight, {"input_dim": 1, "output_dim": 0})
+        layer.register_parameter("weight", weight)
+        set_weight_attrs(weight, extra_weight_attrs)
+
+    def process_weights_after_loading(self, layer):
+        from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+        assert layer.weight.is_pinned(), "exl3rocm: host embedding table is not pinned"
+        layer.exl3_uva_weight = get_accelerator_view_from_cpu_tensor(layer.weight)  # plain attribute, not a buffer
+
+    def apply(self, layer, x, bias=None):
+        raise NotImplementedError("exl3rocm: host input embedding cannot be used as an output head")
+
+    def embedding(self, layer, input_):
+        return torch.nn.functional.embedding(input_, layer.exl3_uva_weight)
 
 
 class Exl3LinearMethod(LinearMethodBase):
@@ -282,7 +413,7 @@ class Exl3LinearMethod(LinearMethodBase):
         layer.exl3_mcg = None
 
         def reg(name, loader):
-            p = Parameter(torch.empty(0, dtype=torch.int8), requires_grad=False)
+            p = Parameter(torch.empty(0, dtype=_EXL3_PARAM_DTYPES[name]), requires_grad=False)
             p.weight_loader = loader
             layer.register_parameter(name, p)
 
@@ -311,8 +442,10 @@ class Exl3LinearMethod(LinearMethodBase):
 
     def _loader(self, layer, kind):
         def load(param, w, shard_id=None, *args, **kwargs):
-            if shard_id is None:
-                shard_id = getattr(w, "exl3_shard", None)
+            if shard_id is None:  # vLLM main's mappers tag stacked tensors with .shard_id
+                shard_id = getattr(w, "shard_id", None)
+                if shard_id is None:
+                    shard_id = getattr(w, "exl3_shard", None)
             g = self._group_of(layer, shard_id)
             if kind in ("mul1", "mcg"):
                 val = int(w.item())
@@ -375,6 +508,267 @@ class Exl3LinearMethod(LinearMethodBase):
         raise NotImplementedError("exl3rocm: quantized input embeddings are not supported")
 
 
+def _make_moe_method_cls():
+    # FusedMoEMethodBase pulls in the fused_moe package; defined lazily so importing the plugin
+    # (every vLLM process, before platform init) stays light
+    from vllm.model_executor.layers.fused_moe.fused_moe_method_base import FusedMoEMethodBase
+
+    # vLLM's expert mapping: gate_proj -> w1, up_proj -> w3 (both into w13_*), down_proj -> w2
+    shard_proj = {"w1": "gate", "w3": "up", "w2": "down"}
+
+    class Exl3MoEMethod(FusedMoEMethodBase):
+        """Routed experts of one MoE layer as moe_ops.Exl3Experts (per-expert stacked EXL3 tensors).
+        The registered w13_* / w2_* Parameters are 0-size load targets; their loader copies checkpoint
+        tensor experts.E.<proj>.<kind> into row E of the stacked tensor. Returns the routed sum only:
+        the runner adds the shared expert."""
+
+        def __init__(self, config: Exl3Config, moe, K):
+            super().__init__(moe)
+            self.config = config
+            self.K = K  # (gate, up, down)
+
+        def create_weights(self, layer, num_experts, hidden_size, intermediate_size_per_partition,
+                           params_dtype, **extra_weight_attrs):
+            from vllm.config import get_current_vllm_config
+            from .moe_ops import Exl3Experts
+            if layer.moe_config.moe_parallel_config.tp_size != 1 or layer.moe_config.moe_parallel_config.use_ep:
+                raise NotImplementedError("exl3rocm: tensor / expert parallel MoE is not supported")
+            sched = get_current_vllm_config().scheduler_config
+            cb = self.config.codebook
+            experts = Exl3Experts.empty(
+                num_experts, hidden_size, intermediate_size_per_partition, self.K,
+                layer.moe_config.experts_per_token, device=torch.empty(0).device,
+                codebook=((cb == "mcg", cb == "mul1"),) * 3,
+                # small-M chunks are capped at 128 // top_k tokens anyway; this only sizes scratch
+                max_tokens=sched.max_num_batched_tokens,
+                # above ~200 rows the batched reconstruct path wins (experiments/0030 test_moe_ops)
+                large_m_threshold=int(os.environ.get("EXL3_MOE_LARGE_M", "192")))
+            layer.exl3_experts = experts
+            for name, t in experts.tensors().items():
+                layer.register_buffer(f"exl3_{name}", t, persistent=False)
+            layer.exl3_loaded = set()
+            kinds = ["trellis", "suh", "svh"] + ([cb] if cb in ("mcg", "mul1") else [])
+            for w in ("w13", "w2"):
+                for kind in kinds:
+                    p = Parameter(torch.empty(0, dtype=_EXL3_PARAM_DTYPES[kind]), requires_grad=False)
+                    p.weight_loader = self._loader(layer, kind)
+                    layer.register_parameter(f"{w}_{kind}", p)
+
+        @staticmethod
+        def _loader(layer, kind):
+            def load(param, loaded_weight, weight_name=None, shard_id=None, expert_id=None,
+                     return_success=False, **kwargs):
+                proj = shard_proj[shard_id]
+                if kind in ("trellis", "suh", "svh"):
+                    dst = getattr(layer.exl3_experts, f"{proj}_{kind}")[expert_id]
+                    assert tuple(loaded_weight.shape) == tuple(dst.shape), \
+                        f"exl3rocm: {layer.layer_name} expert {expert_id} {proj}_{kind} " \
+                        f"{tuple(loaded_weight.shape)} vs {tuple(dst.shape)}"
+                    dst.copy_(loaded_weight)
+                layer.exl3_loaded.add((proj, kind, expert_id))
+                return True if return_success else None
+            return load
+
+        def process_weights_after_loading(self, layer):
+            ex = layer.exl3_experts
+            n = sum(1 for k in layer.exl3_loaded if k[1] in ("trellis", "suh", "svh"))
+            assert n == 9 * ex.E, f"exl3rocm: {layer.layer_name}: {n} of {9 * ex.E} expert tensors loaded"
+            for name in [n for n in layer._parameters if n.startswith(("w13_", "w2_"))]:
+                del layer._parameters[name]
+            del layer.exl3_loaded
+            ex.finalize(warmup=True)
+
+        def get_fused_moe_quant_config(self, layer):
+            return None
+
+        def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
+            return layer.exl3_experts.forward(x, topk_ids, topk_weights)
+
+    return Exl3MoEMethod
+
+
+_MOE_METHOD_CLS = None
+
+
+def Exl3MoEMethod(config, moe, K):
+    global _MOE_METHOD_CLS
+    if _MOE_METHOD_CLS is None:
+        _MOE_METHOD_CLS = _make_moe_method_cls()
+    return _MOE_METHOD_CLS(config, moe, K)
+
+
+def _install_shared_experts_same_stream():
+    """vLLM may run a MoE layer's shared expert on an aux stream, concurrently with the routed
+    experts. Both are EXL3 here and the extension's GEMV parameter block is one per device, so
+    concurrent launches from two streams race on it: keep exl3 models' shared experts on the main
+    stream (what VLLM_DISABLE_SHARED_EXPERTS_STREAM=1 does globally)."""
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
+    orig = SharedExperts.__init__
+    if getattr(orig, "_exl3_same_stream", False):
+        return
+
+    def __init__(self, *a, **kw):
+        orig(self, *a, **kw)
+        cfg = get_current_vllm_config_or_none()
+        if isinstance(getattr(cfg, "quant_config", None), Exl3Config) and self._stream is not None:
+            self._stream = None  # -> SharedExpertsOrder.NO_OVERLAP
+            logger.info_once("exl3rocm: MoE shared experts run on the main stream")
+
+    __init__._exl3_same_stream = True
+    SharedExperts.__init__ = __init__
+
+
+def _install_cached_memory_trim():
+    """Long prefills leave the caching allocator holding freed blocks: per-chunk temporaries grow with the
+    context, a larger request cannot reuse the smaller cached segments, and without expandable segments
+    (they corrupt weights on this ROCm build) nothing returns them. At 56k tokens that was +0.68 GiB
+    reserved for +0.16 GiB allocated. After a step, if more than EXL3_TRIM_CACHED_MB (default 256) is
+    cached but unused, release it. The check reads host-side counters only; the release syncs once."""
+    limit = int(os.environ.get("EXL3_TRIM_CACHED_MB", "256")) * 2**20
+    if limit <= 0:
+        return
+    try:
+        from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    except ImportError:
+        return
+    orig = GPUModelRunner.execute_model
+    if getattr(orig, "_exl3_trim", False):
+        return
+
+    debug = os.environ.get("EXL3_DEBUG_STEP_MEM") == "1"
+
+    def execute_model(self, *args, **kwargs):
+        out = orig(self, *args, **kwargs)
+        if debug and not torch.cuda.is_current_stream_capturing():
+            torch.cuda.synchronize()
+            free, total = torch.cuda.mem_get_info()
+            logger.info("exl3dbg step mem: allocated %d MiB, peak allocated %d, reserved %d, peak reserved %d, "
+                        "card used %d", torch.cuda.memory_allocated() >> 20, torch.cuda.max_memory_allocated() >> 20,
+                        torch.cuda.memory_reserved() >> 20, torch.cuda.max_memory_reserved() >> 20,
+                        (total - free) >> 20)
+            torch.cuda.reset_peak_memory_stats()
+        if torch.cuda.memory_reserved() - torch.cuda.memory_allocated() > limit \
+                and not torch.cuda.is_current_stream_capturing():
+            torch.cuda.empty_cache()
+        return out
+
+    execute_model._exl3_trim = True
+    GPUModelRunner.execute_model = execute_model
+
+
+def _install_qwen4_processor_fallback():
+    """Qwen4 checkpoints name a remote-code tokenizer and processor (tokenization_qwen4.py,
+    processing_qwen4.py) that the EXL3 folders do not ship. vLLM builds the vision processor as
+    Qwen3VLProcessor, but transformers loads its tokenizer through AutoTokenizer, which refuses the
+    missing remote code, so a vision server cannot start. For a local folder whose tokenizer_config
+    names Qwen4Tokenizer and that lacks tokenization_qwen4.py, AutoTokenizer returns the folder's
+    tokenizer.json as a plain fast tokenizer instead (the special tokens are Qwen3-VL's:
+    <|vision_start|>, <|image_pad|>, <|vision_end|>). Chat requests still need --tokenizer-mode hf:
+    vLLM's qwen4 renderer insists on the native class's chat encoder."""
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
+    orig = AutoTokenizer.from_pretrained.__func__
+    if getattr(orig, "_exl3_qwen4", False):
+        return
+
+    def _missing_qwen4(path):
+        try:
+            if not os.path.isdir(path) or os.path.exists(os.path.join(path, "tokenization_qwen4.py")) \
+                    or not os.path.isfile(os.path.join(path, "tokenizer.json")):
+                return False
+            with open(os.path.join(path, "tokenizer_config.json")) as f:
+                return json.load(f).get("tokenizer_class") == "Qwen4Tokenizer"
+        except (OSError, ValueError, TypeError):
+            return False
+
+    def from_pretrained(cls, pretrained_model_name_or_path, *args, **kwargs):
+        if not kwargs.get("trust_remote_code") and _missing_qwen4(str(pretrained_model_name_or_path)):
+            logger.info_once("exl3rocm: Qwen4 remote-code tokenizer not shipped; using %s/tokenizer.json",
+                             pretrained_model_name_or_path)
+            kwargs.pop("trust_remote_code", None)
+            return PreTrainedTokenizerFast.from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
+        return orig(cls, pretrained_model_name_or_path, *args, **kwargs)
+
+    from_pretrained._exl3_qwen4 = True
+    AutoTokenizer.from_pretrained = classmethod(from_pretrained)
+
+
+def _install_qwen4_ple():
+    """Qwen4's PLE n-gram table is 38 GiB; vLLM's ROCm default (EngramConfig.cpu_offload) pins all of
+    it in host RAM, which this 62 GB desktop cannot afford. Serve it from the checkpoint mmap instead
+    (qwen4_ngram), and if that cannot be installed, make the pinned class refuse rather than pin."""
+    try:
+        from vllm.platforms import current_platform
+        if not current_platform.is_rocm():
+            return
+        from vllm.models.qwen4_exp.amd import ple_layer
+    except Exception:
+        return
+    try:
+        from . import qwen4_ngram
+        if qwen4_ngram.install():
+            return
+    except Exception as e:  # noqa: BLE001
+        logger.warning("exl3rocm: page-cache PLE table unavailable: %r", e)
+    if os.environ.get("EXL3_ALLOW_PINNED_PLE") == "1" or getattr(ple_layer, "_exl3_pinned_refused", False):
+        return
+
+    class RefusePinnedPLE:
+        def __init__(self, *a, **kw):
+            raise RuntimeError("exl3rocm: refusing to pin the whole Qwen4 PLE n-gram table in host RAM "
+                               "(qwen4_ngram.install() did not run); set EXL3_ALLOW_PINNED_PLE=1 to allow it")
+
+    ple_layer.Qwen4ExpPLEPinnedHostEmbedding = RefusePinnedPLE
+    ple_layer._exl3_pinned_refused = True
+
+
+def _install_qwen4_drafter_hooks():
+    """Qwen4ExpMTP builds a full input embedding (0.95 GiB fp16 here) that it loads from the target's
+    checkpoint tensor, and declares no has_own_embed_tokens, so vLLM keeps that copy. Declare it shared
+    (vLLM then installs the target's embed_tokens) and build the drafter's own as a 0-size placeholder."""
+    if os.environ.get("EXL3_DRAFTER_PLACEHOLDERS", "1") == "0":
+        return
+    import functools
+    import inspect
+    from vllm.config import get_current_vllm_config_or_none
+    for cls in _qwen3_5_classes(("vllm.models.qwen4_exp.amd.mtp",), ("Qwen4ExpMTP",)):
+        if getattr(cls.__init__, "_exl3_qwen4_drafter", False):
+            continue
+        cls.has_own_embed_tokens = False
+
+        # functools.wraps: vLLM inspects the drafter's __init__ signature for vllm_config
+        @functools.wraps(cls.__init__)
+        def mtp_init(self, *a, orig=cls.__init__, **kw):
+            prev, _BUILDING_DRAFTER["qwen4"] = _BUILDING_DRAFTER.get("qwen4", False), True
+            try:
+                orig(self, *a, **kw)
+            finally:
+                _BUILDING_DRAFTER["qwen4"] = prev
+
+        mtp_init._exl3_qwen4_drafter = True
+        cls.__init__ = mtp_init
+    orig = VocabParallelEmbedding.__init__
+    if getattr(orig, "_exl3_drafter_embed", False):
+        return
+
+    sig = inspect.signature(orig)
+
+    @functools.wraps(orig)
+    def __init__(self, *args, **kwargs):
+        if _BUILDING_DRAFTER.get("qwen4") and _BUILDING_DRAFTER["on"] and type(self) is VocabParallelEmbedding:
+            b = sig.bind(self, *args, **kwargs)
+            cfg = get_current_vllm_config_or_none()
+            qc = getattr(cfg, "quant_config", None) if cfg is not None else None
+            if isinstance(qc, Exl3Config) and b.arguments.get("quant_config") is None \
+                    and b.arguments.get("quant_method") is None:
+                b.arguments["quant_config"] = qc  # -> get_quant_method -> SharedPlaceholderMethod
+                return orig(*b.args, **b.kwargs)
+        return orig(self, *args, **kwargs)
+
+    __init__._exl3_drafter_embed = True
+    VocabParallelEmbedding.__init__ = __init__
+
+
 def ops_slice_n() -> int:
     from .ops import RECON_SLICE_N
     return RECON_SLICE_N
@@ -385,7 +779,10 @@ def _install_debug_module_sync():
     before every module forward, so a GPU fault names the module that issued it.
     Eager mode only (compiled graphs bypass module hooks)."""
     import sys
-    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+    try:  # the V2 runner (the only one on vLLM main)
+        from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    except ImportError:
+        from vllm.v1.worker.gpu_model_runner import GPUModelRunner
     orig = GPUModelRunner.load_model
 
     def load_model(self, *a, **kw):
@@ -407,7 +804,8 @@ def _install_fp8_embedding_hook():
     quant_config, so no quantization plugin can choose the embedding's storage and vLLM would
     upcast the checkpoint's fp8 table to fp16 (+1.18 GiB). Inject the config for a plain
     (non-lm_head) embedding of exactly the checkpoint's embed shape, constructed while an
-    exl3 model with an fp8 embedding is being built. Anything else is untouched."""
+    exl3 model with an fp8 or host embedding is being built (Qwen4ExpModel builds it the same
+    way). Anything else is untouched."""
     import inspect
     from vllm.config import get_current_vllm_config_or_none
     orig = VocabParallelEmbedding.__init__
@@ -418,7 +816,10 @@ def _install_fp8_embedding_hook():
             b = sig.bind(self, *args, **kwargs)
             cfg = get_current_vllm_config_or_none()
             qc = getattr(cfg, "quant_config", None) if cfg is not None else None
-            if (isinstance(qc, Exl3Config) and qc.fp8_embedding and b.arguments.get("quant_config") is None
+            # a preselected quant_method (vLLM main kwarg) wins over quant_config, so leave those alone
+            if (isinstance(qc, Exl3Config) and (qc.fp8_embedding or qc.host_embedding)
+                    and b.arguments.get("quant_config") is None
+                    and b.arguments.get("quant_method") is None
                     and (b.arguments["num_embeddings"], b.arguments["embedding_dim"]) == qc.embed_shape):
                 b.arguments["quant_config"] = qc
                 b.arguments["prefix"] = b.arguments.get("prefix") or "embed_tokens"
@@ -487,34 +888,44 @@ def _draft_logits(lm, hidden_states):
 
 
 def _install_draft_logits_patch():
-    try:
-        from vllm.model_executor.models import qwen3_5_mtp
-    except Exception:
-        return
-    cls = qwen3_5_mtp.Qwen3_5MTP
-    if getattr(cls, "_exl3_patched", False):
-        return
-    orig = cls.compute_logits
+    import inspect
+    for cls in _qwen3_5_classes(_MTP_MODULES, _MTP_CLASSES):
+        _patch_draft_logits(cls, inspect)
 
-    def compute_logits(self, hidden_states, spec_step_idx: int = 0):
+
+def _patch_draft_logits(cls, inspect):
+    # function markers, as in _install_drafter_placeholder_hook (Qwen3_5MoeMTP inherits both methods)
+    orig = cls.compute_logits
+    if not getattr(orig, "_exl3_patched", False):
+        def compute_logits(self, hidden_states, spec_step_idx: int = 0):
+            lm = self.lm_head
+            if getattr(lm, "exl3_draft_groups", None) is None:
+                return orig(self, hidden_states, spec_step_idx)
+            from . import ops  # noqa: F401
+            sub = _draft_logits(lm, hidden_states)
+            logits = sub.new_full((sub.shape[0], sum(lm.exl3_n)), float("-inf"))
+            logits.index_copy_(1, lm.exl3_draft_cols, sub)
+            return logits[:, : self.config.vocab_size].to(hidden_states.dtype)
+
+        compute_logits._exl3_patched = True
+        cls.compute_logits = compute_logits
+
+    # with use_local_argmax_reduction, greedy drafting goes through get_top_tokens (LocalArgmaxMixin), not
+    # compute_logits: argmax over the pruned columns, mapped back to vocab ids (no full-vocab tensor at all).
+    # vLLM main passes spec_step_idx (multi-module MTP); 0.28's mixin method does not take it.
+    orig_top = getattr(cls, "get_top_tokens", None)
+    if orig_top is None or getattr(orig_top, "_exl3_patched", False):
+        return
+    try:
+        top_takes_step = "spec_step_idx" in inspect.signature(orig_top).parameters
+    except (TypeError, ValueError):
+        top_takes_step = False
+
+    def get_top_tokens(self, hidden_states, spec_step_idx: int = 0):
         lm = self.lm_head
         if getattr(lm, "exl3_draft_groups", None) is None:
-            return orig(self, hidden_states, spec_step_idx)
-        from . import ops  # noqa: F401
-        sub = _draft_logits(lm, hidden_states)
-        logits = sub.new_full((sub.shape[0], sum(lm.exl3_n)), float("-inf"))
-        logits.index_copy_(1, lm.exl3_draft_cols, sub)
-        return logits[:, : self.config.vocab_size].to(hidden_states.dtype)
-
-    cls.compute_logits = compute_logits
-
-    # greedy drafting goes through get_top_tokens (LocalArgmaxMixin), not compute_logits:
-    # argmax over the pruned columns, mapped back to vocab ids (no full-vocab tensor at all)
-    orig_top = getattr(cls, "get_top_tokens", None)
-
-    def get_top_tokens(self, hidden_states):
-        lm = self.lm_head
-        if getattr(lm, "exl3_draft_groups", None) is None or orig_top is None:
+            if top_takes_step:
+                return orig_top(self, hidden_states, spec_step_idx=spec_step_idx)
             return orig_top(self, hidden_states)
         from . import ops  # noqa: F401
         sub = _draft_logits(lm, hidden_states)
@@ -523,9 +934,8 @@ def _install_draft_logits_patch():
         sub = sub.masked_fill((cols >= vocab)[None, :], float("-inf"))
         return cols[sub.argmax(dim=-1)]
 
-    if orig_top is not None:
-        cls.get_top_tokens = get_top_tokens
-    cls._exl3_patched = True
+    get_top_tokens._exl3_patched = True
+    cls.get_top_tokens = get_top_tokens
 
 
 _VISUAL_QKV_SPLIT = re.compile(r"^(.*\bvisual\.blocks\.\d+\.attn\.)([qkv])_proj\.(trellis|suh|svh|mul1|bias)$")
@@ -556,7 +966,9 @@ def _visual_qkv_stream(weights):
         if m:
             if bf16 or m.group(3) == "bias":
                 continue
-            w.exl3_shard = m.group(2)
+            # vLLM main's QKVParallelLinear.load_weights passes w.shard_id to the loader; 0.28 only
+            # reaches the loader through exl3_shard
+            w.shard_id = w.exl3_shard = m.group(2)
             yield m.group(1) + "qkv." + m.group(3), w
         elif not bf16 and _VISUAL_QKV_FUSED_W.search(n):
             continue
@@ -566,21 +978,18 @@ def _visual_qkv_stream(weights):
 
 def _install_visual_qkv_filter():
     """Route the vision q/k/v tensors (see _visual_qkv_stream)."""
-    try:
-        from vllm.model_executor.models import qwen3_5
-    except Exception:
-        return
-    for cls in (getattr(qwen3_5, "Qwen3_5ForConditionalGeneration", None),
-                getattr(qwen3_5, "Qwen3_5MoeForConditionalGeneration", None)):
-        if cls is None or getattr(cls, "_exl3_visual_filter", False):
-            continue
+    # function markers, as in _install_drafter_placeholder_hook (the amd MoE class inherits load_weights)
+    for cls in _qwen3_5_classes(_QWEN3_5_MODEL_MODULES, ("Qwen3_5ForConditionalGeneration",
+                                                         "Qwen3_5MoeForConditionalGeneration")):
         orig = cls.load_weights
+        if getattr(orig, "_exl3_visual_filter", False):
+            continue
 
         def load_weights(self, weights, orig=orig):
             return orig(self, _visual_qkv_stream(weights))
 
+        load_weights._exl3_visual_filter = True
         cls.load_weights = load_weights
-        cls._exl3_visual_filter = True
 
 
 def _install_pth_prefill_dequant():
@@ -834,18 +1243,36 @@ def _install_kv_headroom_check():
             from vllm.utils.math_utils import cdiv
             from vllm.v1.kv_cache_interface import MambaSpec
             groups = kv_cache_config.kv_cache_groups
-            if not any(isinstance(g.kv_cache_spec, MambaSpec) for g in groups):
+
+            def spec(g):  # 0.28: one spec per group; main: per-layer specs, uniform within a group
+                return g.kv_cache_spec if hasattr(g, "kv_cache_spec") else g.distinct_specs[0]
+
+            if not any(isinstance(spec(g), MambaSpec) for g in groups):
                 return
-            per_req = sum(cdiv(g.kv_cache_spec.max_memory_usage_bytes(vllm_config), g.kv_cache_spec.page_size_bytes)
-                          for g in groups)
+            on_main = all(hasattr(g, "max_allocated_blocks_per_request") for g in groups)
+            if on_main:
+                # main: the scheduler's own count (attention cdiv(len, block) + per mamba group 2 + spec
+                # + prefill-checkpoint blocks); the specs no longer carry max_memory_usage_bytes
+                per_req = sum(g.max_allocated_blocks_per_request(vllm_config) for g in groups)
+            else:
+                per_req = sum(cdiv(spec(g).max_memory_usage_bytes(vllm_config), spec(g).page_size_bytes)
+                              for g in groups)
             spare = kv_cache_config.num_blocks - 1 - per_req  # block 0 is the null block
-            if spare >= _KV_HEADROOM_BLOCKS:
+            # vLLM main admits what it sizes: with 0 spare blocks a 16,157-token prompt + 128 tokens at
+            # max_model_len 16384 (MTP-3, prefix caching) completed (experiments/0030-vllm-main q38_stall16k_b)
+            if spare >= (0 if on_main else _KV_HEADROOM_BLOCKS):
+                logger.info("exl3rocm: KV pool %d blocks, one max_model_len request needs %d, %d spare",
+                            kv_cache_config.num_blocks, per_req, spare)
                 return
             short = _KV_HEADROOM_BLOCKS - spare
-            bsz = min(g.kv_cache_spec.block_size for g in groups if not isinstance(g.kv_cache_spec, MambaSpec))
+            bsz = min(spec(g).block_size for g in groups if not isinstance(spec(g), MambaSpec))
             fit_len = vllm_config.model_config.max_model_len - short * bsz
             try:
-                extra = f"about {short * kv_cache_utils._pool_bytes_per_block(vllm_config, groups):,} more bytes of " \
+                try:  # vLLM main moved it
+                    from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block
+                except ImportError:
+                    _pool_bytes_per_block = kv_cache_utils._pool_bytes_per_block
+                extra = f"about {short * _pool_bytes_per_block(vllm_config, groups):,} more bytes of " \
                         "--kv-cache-memory-bytes"
             except Exception:
                 extra = f"{short} more KV blocks"
@@ -854,14 +1281,14 @@ def _install_kv_headroom_check():
                 "pages); vLLM can stall a prompt near max_model_len indefinitely in this state. Use %s, or "
                 "--max-model-len %d or less.", max(spare, 0), bsz, extra, max(fit_len, bsz))
         except Exception as e:  # never block startup on a diagnostic
-            logger.debug("exl3rocm: KV headroom check skipped: %s", e)
+            logger.info("exl3rocm: KV headroom check skipped: %r", e)
 
     update_kv_cache_capacity._exl3_wrapped = True
     kv_cache_utils.update_kv_cache_capacity = update_kv_cache_capacity
     _rebind_imported("update_kv_cache_capacity", orig, update_kv_cache_capacity)
 
 
-_KV_HEADROOM_BLOCKS = 3  # tested: 3 spare served a 32,344-token prompt at max_model_len 32768; 0 stalled
+_KV_HEADROOM_BLOCKS = 3  # vLLM 0.28: 3 spare served a 32,344-token prompt at max_model_len 32768; 0 stalled
 
 
 def _install_kv_int4_emulation(which):
@@ -885,7 +1312,9 @@ def _install_kv_int4_emulation(which):
 
     def fq(x):
         r = single_rht(x.float()).to(x.dtype).float()
-        lo, hi = r.amin(-1, keepdim=True), r.amax(-1, keepdim=True)
+        # range kept around 0 as in vLLM main's quantizer (c49bd75c4; the 4-bit zero point cannot express
+        # an all-positive or all-negative range)
+        lo, hi = r.amin(-1, keepdim=True).clamp_max(0), r.amax(-1, keepdim=True).clamp_min(0)
         sc = ((hi - lo) / 15.0).clamp_min(1e-6)
         zp = rnd(-lo / sc).clamp(0, 15)
         q = rnd(r * (1.0 / sc) + zp).clamp(0, 15)
@@ -959,8 +1388,7 @@ def register():
     if os.environ.get("EXL3_DEBUG_GRAPH_TIME"):
         _install_debug_graph_timing()
     from . import ops  # noqa: F401  (registers torch.ops.exl3rocm.linear)
-    if os.environ.get("EXL3_FP8_EMBEDDING", "1") != "0":
-        _install_fp8_embedding_hook()
+    _install_fp8_embedding_hook()  # fp8 or host embedding; a no-op unless the checkpoint config asks for one
     _install_visual_qkv_filter()
     if os.environ.get("EXL3_DRAFT_VOCAB_BLOCKS", "640") != "0":
         _install_draft_logits_patch()
@@ -974,6 +1402,11 @@ def register():
         _install_kv_int4()
     if os.environ.get("EXL3_DEBUG_MODULE_SYNC") == "1":
         _install_debug_module_sync()
+    _install_shared_experts_same_stream()
+    _install_cached_memory_trim()
+    _install_qwen4_ple()
+    _install_qwen4_drafter_hooks()
+    _install_qwen4_processor_fallback()
     if os.environ.get("EXL3_KV_EMU_INT4") or os.environ.get("EXL3_KV_STATS") or os.environ.get("EXL3_KV_SAMPLES"):
         _install_kv_int4_emulation(os.environ.get("EXL3_KV_EMU_INT4", ""))
     return None

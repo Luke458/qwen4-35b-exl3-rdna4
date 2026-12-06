@@ -294,6 +294,10 @@ def _quant_pack(y_ptr, kc_ptr, vc_ptr, ks_ptr, vs_ptr, slot_ptr, rows, heads,
     c = tl.arange(0, NC)
     lo = mu + (lo0 - mu) * (1.0 - CLIP_STEP * (c // CLIP_STEPS))
     hi = mu + (hi0 - mu) * (1.0 - CLIP_STEP * (c % CLIP_STEPS))
+    # keep 0 inside every candidate range (vLLM c49bd75c4): the zero point is clamped to [0, 15], so a
+    # same-sign row (e.g. a dominant-coordinate BOS row after the RHT) would otherwise saturate at one end
+    lo = tl.minimum(lo, 0.0)
+    hi = tl.maximum(hi, 0.0)
     sc = tl.maximum((hi - lo) / 15.0, 1e-6)
     zr = -lo / sc
     zp = tl.minimum(tl.maximum(tl.where(zr >= 0, zr + 0.5, zr - 0.5).to(tl.int32), 0), 15)
@@ -501,6 +505,9 @@ def supported(kw) -> bool:
     return (kw.get("alibi_slopes") is None and kw.get("sinks") is None and not kw.get("softcap")
             and kw.get("qq_bias") is None and kw.get("mm_prefix_range") is None and kw.get("output_scale") is None
             and tuple(kw.get("window_size", (-1, -1)))[0] < 0 and kw.get("causal") is True
+            # vLLM main: R-SWA prefixes, chunked attention, sqrt ALiBi
+            and kw.get("rswa_prefix_lens") is None and (kw.get("chunk_lookback") is None or kw["chunk_lookback"] < 0)
+            and not kw.get("use_alibi_sqrt")
             and kw["q"].dtype == torch.float16 and kw["q"].shape[-1] % 32 == 0)
 
 
