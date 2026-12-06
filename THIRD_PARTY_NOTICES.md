@@ -7,10 +7,22 @@ The fork is distributed under the MIT License, copyright (c) 2025 Turboderp. Its
 The upstream MIT notice is also included in `patches/UPSTREAM-LICENSE` because
 the patch files contain upstream source context.
 
-The EXL3 model weights are not included. The tested
-[GestaltLabs checkpoint](https://huggingface.co/GestaltLabs/Qwen3.8-27B-EXL3-11.5GB)
-is listed under Apache-2.0; obtain its license and attribution alongside the
-weights. This project's MIT license does not replace model or dependency terms.
+`vllm_plugin/patches/exl3-fork/` holds further patches to the same fork (MIT, as above), including
+`0004-block-reduce-broadcast-lane0.patch`, a one-line fix to the fork's `reduction.cuh`.
+`vllm_plugin/exl3rocm/qwen4.py` reimplements the fork's EXL3 reconstruction math (Hadamard transforms and
+the `mcg` codebook) in torch, and `tools/qwen4_moe_compat.py` registers an architecture alias on the fork's
+Qwen4Exp classes at runtime; neither copies fork source files.
+
+## Models
+
+The model weights are not included; obtain their licenses and attribution alongside the weights. This
+project's MIT license does not replace model or dependency terms.
+
+- Qwen4-35B-A3B: base model [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) by the Qwen
+  team; the tested EXL3 quant is [Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB)
+  (revision `7bcdef51fda6862f8fbf13c7f3f2928d0b5c5ad5`), listed under Apache-2.0.
+- Qwen3.8-27B: base model by the Qwen team; the tested EXL3 quant is the
+  [GestaltLabs checkpoint](https://huggingface.co/GestaltLabs/Qwen3.8-27B-EXL3-11.5GB), listed under Apache-2.0.
 
 ## 0xSero/exl3xpu (MIT)
 
@@ -59,3 +71,14 @@ mask-index fix and one metadata build per step shared across GDN layers; the
 copyright and license): the nibble layout, zero-point-in-scale encoding, randomized Hadamard sign vector and
 the split-KV / online-softmax structure come from it. The plugin otherwise only imports vLLM at runtime and
 does not redistribute it.
+
+The vLLM main route builds [vLLM](https://github.com/vllm-project/vllm) from source at commit
+`7f302bd2a97bb2d2ad904207a5729c855963070f`, cloned into the ignored `vendor/vllm-main` directory by
+`vllm_plugin/tools/build_vllm_main.sh`; vLLM's source is not included in this repository. Qwen4 support in
+vLLM was added by [vLLM PR #71659](https://github.com/vllm-project/vllm/pull/71659) ("Add Qwen4 MoE"). The
+build script's amdsmi packaging step copies vLLM's `tools/vllm-rocm/amdsmi/pyproject.toml` from that checkout
+into a temporary directory, next to the host ROCm installation's own amdsmi Python bindings (copyright AMD; their
+license files are packaged with them); nothing from either is stored in this repository.
+`vllm_plugin/native/requirements-lock.txt`, `constraints.txt` and `build-reqs.txt` list package versions,
+partly derived from vLLM's `pyproject.toml` and `requirements/rocm.txt` (Apache-2.0). The plugin's Qwen4
+modules (`exl3rocm/qwen4_ngram.py`, `exl3rocm/moe_ops.py`, `exl3rocm/qwen4.py`) only import vLLM at runtime.

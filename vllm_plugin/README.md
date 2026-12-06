@@ -1,50 +1,141 @@
 # exl3rocm: EXL3 weights in vLLM on the RX 9070 XT (gfx1201)
 
 An out-of-tree vLLM quantization plugin that serves EXL3 (trellis-quantized)
-checkpoints on RDNA4, on top of the community
-[vllm-rocm-rdna4](https://github.com/Capicua25x/vllm-rocm-rdna4) 0.28.0 image.
-It reuses the kernels of the pinned ROCm fork in `vendor/rocm_exl3`. The plugin
+checkpoints on RDNA4. It runs on two bases:
+- **vLLM main** (commit `7f302bd`), built natively for gfx1201 by `tools/build_vllm_main.sh`: Qwen4-35B-A3B
+  (dense EXL3 layers, EXL3 MoE experts, hyper-connections, the PLE n-gram table) and Qwen3.8-27B;
+- legacy: the community [vllm-rocm-rdna4](https://github.com/Capicua25x/vllm-rocm-rdna4) **0.28.0** image
+  (podman), where Qwen3.8-27B was first released
+  ([Luke458/qwen38-27b-exl3-rdna4](https://github.com/Luke458/qwen38-27b-exl3-rdna4)). Its scripts are kept but
+  no longer maintained.
+
+It reuses the kernels of the pinned ROCm fork (`vendor/rocm_exl3`, plus `patches/exl3-fork/`). The plugin
 structure is adapted from [0xSero/exl3xpu](https://github.com/0xSero/exl3xpu) (MIT).
 
-Status: experimental. It has been tested only with the GestaltLabs Qwen3.8-27B EXL3 11.5 GB checkpoint on one GPU
-(text, single images, reasoning and tool-call parsing). Measurements are in
-[`docs/VLLM_PORT_ASSESSMENT.md`](../docs/VLLM_PORT_ASSESSMENT.md) and [`docs/DECODE_TRACE.md`](../docs/DECODE_TRACE.md).
+Status: experimental. Tested with two checkpoints on one GPU: Mia-AiLab's Qwen4-35B-A3B EXL3 16 GB on vLLM main
+(text, reasoning and tool-call parsing; see [`docs/QWEN4.md`](../docs/QWEN4.md)) and GestaltLabs' Qwen3.8-27B EXL3
+11.5 GB on vLLM main and 0.28 (text, single images, reasoning and tool-call parsing; 0.28 measurements in
+[`docs/VLLM_PORT_ASSESSMENT.md`](../docs/VLLM_PORT_ASSESSMENT.md) and [`docs/DECODE_TRACE.md`](../docs/DECODE_TRACE.md)).
 
 ## Layout
 
 | path | what |
 |---|---|
-| `exl3rocm/plugin.py` | `exl3` quantization config, per-checkpoint-tensor ("group") linear method, fp8 embedding method |
+| `exl3rocm/plugin.py` | `exl3` quantization config, per-checkpoint-tensor ("group") linear method, fp8 / host embedding methods, EXL3 FusedMoE method, vLLM patches |
 | `exl3rocm/ops.py` | opaque torch custom ops over the compiled kernel extension |
+| `exl3rocm/moe_ops.py` | routed-expert compute for EXL3 MoE layers (graph-safe GEMV path for decode, batched reconstruct path for prefill) |
+| `exl3rocm/qwen4.py` | EXL3 dequantization of Qwen4's hyper-connection weights into dense tensors while loading |
+| `exl3rocm/qwen4_ngram.py` | Qwen4's 38 GiB PLE n-gram table served from the checkpoint files through the page cache (ROCm) |
 | `exl3rocm/kv_dequant.py` | Triton gather + dequantize of 8-bit and 4-bit KV blocks for prefill attention |
 | `exl3rocm/kv_int4.py` | 4-bit KV cache (`int4_per_token_head`): cache write, decode / MTP-verify attention, prefill |
 | `exl3rocm/kv_means.pt` | per-layer K/V channel means that center the 4-bit cache (from `tools/calib_kv_means.py`) |
-| `run_exl3_server.sh` | podman launcher for an EXL3 checkpoint |
-| `tools/build_ext_in_image.sh` | build the kernel extension against the image's torch |
+| `run_exl3_native.sh` | native launcher (vLLM main in `.venv-vllm`, no container); `../serve-qwen4.sh` and `../serve.sh` wrap it |
+| `run_exl3_server.sh` | legacy: podman launcher for the vLLM 0.28 image |
+| `tools/build_vllm_main.sh` | native build: vLLM main at the pinned commit, torch 2.14.0+rocm7.2 venv, amdsmi, plugin, extension |
+| `native/` | build inputs: tested package lock, constraints / overrides, build requirements, CMake stubs for hipFile and hipSPARSELt |
+| `tools/build_ext_native.sh` | build the kernel extension natively against a venv's torch (C++20 for torch 2.14) |
+| `tools/build_ext_in_image.sh` | legacy: build the kernel extension against the 0.28 image's torch |
 | `tools/run_base_server.sh` | launcher for unquantized models (engine baselines) |
 | `tools/bench_client.py` | single-stream decode benchmark (OpenAI API) |
 | `tools/longctx_bench.py`, `tools/concurrency_bench.py` | long-prompt prefill/decode, concurrent streams |
 | `tools/mem_probe.sh` | start a profile, report KV capacity and peak VRAM under stress |
 | `tools/calib_kv_means.py` | recompute `kv_means.pt` (run inside the image) |
-| `patches/exl3-fork/` | kernel patches on the pinned fork (decode GEMV, multi-row verify GEMV, graph-safe fused Hadamard) |
-| `patches/vllm-0.28.0-rdna4/` | vLLM GDN metadata patch, mounted over the image by the launcher |
+| `patches/exl3-fork/` | kernel patches on the pinned fork (decode GEMV, multi-row verify GEMV, graph-safe fused Hadamard, block-reduction lane-0 fix) |
+| `patches/vllm-0.28.0-rdna4/` | legacy: vLLM 0.28 GDN metadata patch, mounted over the image by `run_exl3_server.sh` (main has the fix) |
 | `tests/xcheck_ext.py` | bitwise cross-check of two extension builds |
 | `tests/sweep_op.py` | fault-isolation sweep of the op over every checkpoint shape |
 | `tests/offline_probe.py` | offline load + greedy generation, options as JSON |
 
 ## Quick start
 
-See the [top-level quickstart](../README.md#quickstart) for the full commands. In short:
+See the [top-level quickstart](../README.md#quickstart-qwen4-35b-a3b) for the full commands. In short:
 
 ```bash
+# vLLM main, native
+vllm_plugin/tools/build_vllm_main.sh                              # vLLM + plugin + extension (~/models/exl3ext-main)
+vllm_plugin/run_exl3_native.sh <model-dir> qwen4-35b-a3b <flags>    # or ../serve-qwen4.sh <profile>
+vllm_plugin/run_exl3_native.sh <model-dir> qwen38-27b-exl3 <flags>  # or ../serve.sh <profile>
+
+# legacy: vLLM 0.28 image (Qwen3.8)
 vllm_plugin/tools/build_ext_in_image.sh ~/models/exl3ext        # fresh pinned fork + patches, built in the image
-vllm_plugin/run_exl3_server.sh <model-dir> qwen38-27b-exl3 <profile flags below>
+vllm_plugin/run_exl3_server.sh <model-dir> qwen38-27b-exl3 <0.28 profile flags below>
 ```
 
-`run_exl3_server.sh` binds `127.0.0.1:8000`, installs the plugin into the container at start, and forwards
-every `EXL3_*` environment variable. `tests/xcheck_ext.py` compares two extension builds bit for bit.
+Both launchers bind `127.0.0.1:8000`. `run_exl3_native.sh` uses `VENV` (default `.venv-vllm`, where the plugin
+is installed editable) and `EXL3_EXT_DIR` (default `~/models/exl3ext-main`), keeps vLLM's and Triton's caches in
+`~/.cache/vllm-main-exl3`, and passes the environment through. `run_exl3_server.sh` installs the plugin into the
+container at start and forwards every `EXL3_*` environment variable. `tests/xcheck_ext.py` compares two extension
+builds bit for bit.
 
-## Serving profiles (RX 9070 XT, Qwen3.8-27B EXL3 11.5 GB, measured 2026-09-26)
+## Qwen4-35B-A3B on vLLM main (measured 2026-12-06/07)
+
+Profiles, flags and measurements are in `../serve-qwen4.sh` and [`docs/QWEN4.md`](../docs/QWEN4.md). Common flags:
+`--kv-cache-dtype fp8 --max-num-seqs 1 --no-enable-prefix-caching --max-num-batched-tokens 1024
+--tokenizer-mode hf --reasoning-parser qwen4 --enable-auto-tool-choice --tool-call-parser qwen4`, with
+`VLLM_USE_BREAKABLE_CUDAGRAPH=1`, `EXL3_EXPANDABLE_SEGMENTS=0` and `HSA_SCRATCH_SINGLE_LIMIT=33554432`. Text
+profiles add `--language-model-only --compilation-config '{"cudagraph_capture_sizes":[1]}'` and
+`EXL3_TEXT_ONLY=1`: 36k (`--kv-cache-memory-bytes 603979776`, server peak 14,722 MiB, 78-80 tok/s), 48k
+(704643072, 14,954 MiB) and 32k (536870912). `mtp1-16k` uses `--speculative-config
+'{"method":"mtp","num_speculative_tokens":1}'` without the capture override (503316480, 14,872 MiB, 82-90 tok/s);
+`vision-16k` drops `--language-model-only` and sets `EXL3_TEXT_ONLY=0` (352321536, 15,085 MiB).
+
+Qwen4 switches (defaults in parentheses):
+- `EXL3_HOST_EMBEDDING` (auto: on for Qwen4): input embedding in pinned host memory, read through UVA (-966 MiB VRAM);
+- `EXL3_TRIM_CACHED_MB` (256): release allocator-cached memory above this after a step; 0 turns it off;
+- `EXL3_PLE_MMAP` (1): n-gram table from the checkpoint mmaps; 0 keeps vLLM's pinned table, which the plugin
+  refuses to allocate unless `EXL3_ALLOW_PINNED_PLE=1` (it pins 38 GiB of host RAM);
+- `EXL3_MOE_LARGE_M` (192): token count above which eager MoE steps use the batched reconstruct path;
+- `EXL3_ROWWISE_MAX` (4): linear layers on 2..N rows that the multi-row GEMV cannot take (it is `mul1`-only) run the
+  single-row GEMV per row instead of reconstructing the fp16 weight; this is what makes MTP pay off on `mcg`
+  checkpoints.
+
+The kernel extension must include `patches/exl3-fork/0004-block-reduce-broadcast-lane0.patch`: without it the
+gated shared-expert merge is wrong on AMD and MoE outputs are 20-40% off (see `docs/QWEN4.md`, finding 1).
+
+## Qwen3.8-27B on vLLM main (measured 2026-12-06/07)
+
+Common flags (what `../serve.sh` passes): `--max-num-batched-tokens 1024 --mamba-ssm-cache-dtype float16
+--max-num-seqs 4 --speculative-config '{"method":"mtp","num_speculative_tokens":3}' --reasoning-parser qwen3
+--enable-auto-tool-choice --tool-call-parser qwen3_coder`. Per profile:
+
+| profile | flags | KV tokens | server peak | decode prose / code / story | long prompt |
+|---|---|---:|---:|---|---|
+| `32k`, vision | `--kv-cache-dtype int8_per_token_head --max-model-len 32768 --kv-cache-memory-bytes 1760000000` | 33,332 | 14,718 MiB (25k prompt + 1 MP image) | 80.7 / 102.3 / 68.2 tok/s | 25,119 tokens at 1,314 tok/s |
+| `48k-int4`, text-only | `--kv-cache-dtype int4_per_token_head --max-model-len 49152 --kv-cache-memory-bytes 1580000000` | 53,248 | 14,540 MiB at 37k | 80.7 / 100.3 / 63.1 tok/s | 36,871 tokens at 1,319 tok/s |
+| `64k-int4`, text-only | `--kv-cache-dtype int4_per_token_head --max-model-len 65536 --kv-cache-memory-bytes 1870000000` | 70,055 | 14,367 MiB at 25k (51-61k not run) | 80.5 / 100.0 / 62.8 tok/s | 25k tokens at 1,402 tok/s |
+
+Model load is 10.86 GiB with MTP and vision (10.52 GiB text-only). MTP's mean acceptance length was 2.4-3.0.
+Offline without MTP (int8), decode is 43.6 tok/s at short context and 38.4 at 25k. The 32k vision profile fits
+while the desktop uses about 1.2 GiB of VRAM or less (a run next to a 1.6 GiB desktop crossed the card limit).
+The 4-stream stress of the 0.28 measurements was not run on main.
+
+Compared with vLLM 0.28 (section below):
+
+| | vLLM 0.28 | vLLM main |
+|---|---|---|
+| 32k int8: KV tokens / decode prose-code-story / peak | 35,108 / 80-99-65 / 14,755 MiB (+4 streams) | 33,332 / 80.7-102.3-68.2 / 14,718 MiB |
+| 48k int4: pool / tokens / decode | 1.46 GB / 53,426 / ~80 | 1.58 GB / 53,248 / 80.7-100.3-63.1 (1.46 GB refuses to start) |
+| 64k int4: pool / tokens / decode | 1.76 GB / 70,217 / ~80 | 1.87 GB / 70,055 / 80.5-100.0-62.8 |
+| no MTP, int8, single stream | 42 tok/s | 43.6 tok/s (offline) |
+| KV page | 816 tokens | 832 tokens |
+
+Differences on main:
+- **Graphs:** main runs Qwen3.5-family models eagerly on ROCm with breakable CUDA graphs, enabled by vLLM
+  itself; no torch.compile, so no text-only compile-cache split is needed and no flag is required.
+- **KV headroom:** the 0.28 stall described below (a prompt near max-model-len with no spare KV pages) does not
+  happen on main; a pool with 0 spare blocks worked. The int4 profiles still need slightly larger pools on main
+  (vLLM refuses to start 48k-int4 with the 0.28 value).
+- **Prefill tiling:** the plugin's `BLOCK_M` 128 override gains only ~3% on main, whose own default tile for
+  head size 256 is already `BLOCK_M` 32.
+- **GDN metadata:** the fix that `patches/vllm-0.28.0-rdna4/` mounted into the image is native in main.
+- **Dropped profiles:** 0.28's `40k` and `64k` (no MTP, 8 streams) were not measured on main and are not in
+  `serve.sh`; the `128k` / `256k` profiles for 32 GB cards stay, untested, with pools sized by the 0.28 page math.
+
+## Legacy: serving profiles on the vLLM 0.28 image (Qwen3.8-27B EXL3 11.5 GB, measured 2026-09-26)
+
+These are the measurements of the 0.28 release, run with `run_exl3_server.sh` (the 0.28 release's `serve.sh`).
+Several notes below (KV headroom, the 0.28 cannot-disable-MTP limitation, the text-only compile cache) apply to
+0.28 only.
 
 Common flags: `--max-num-batched-tokens 1024 --mamba-ssm-cache-dtype float16 --kv-cache-dtype int8_per_token_head`.
 The vision tower is loaded in every profile. "Server peak" is the server's own VRAM (whole card minus the desktop
@@ -66,7 +157,7 @@ The long-prompt figures of the 40k, 64k and 48k-int4 rows were measured before t
 MTP 2- and 4-stream totals (111 and 124 tok/s) and the plain 2- and 4-stream totals (70 and 128 tok/s) were
 measured with the earlier 16k/2,048-batch settings, which use the same decode kernels.
 
-**32 GB cards (Radeon AI PRO R9700, same gfx1201 chip):** untested. `serve.sh` has `128k` (`--max-model-len 131072
+**32 GB cards (Radeon AI PRO R9700, same gfx1201 chip):** untested. `../serve.sh` has `128k` (`--max-model-len 131072
 --kv-cache-memory-bytes 5250000000`, ~18,700 MiB estimated peak) and `256k` (`--max-model-len 262144
 --kv-cache-memory-bytes 9900000000`, ~23,800 MiB) MTP profiles, sized with the same KV page math (28,853,760-byte
 pages, at least 3 spare). See the [top-level README](../README.md#32-gb-cards-radeon-ai-pro-r9700).
