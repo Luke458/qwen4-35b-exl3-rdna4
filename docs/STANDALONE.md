@@ -18,8 +18,8 @@ Allow roughly 30 GB of free disk for the model, environment, and build.
 The installer does not change drivers, system packages, clocks, or permissions.
 
 ```bash
-git clone https://github.com/Luke458/qwen38-27b-exl3-rdna4.git
-cd qwen38-27b-exl3-rdna4
+git clone https://github.com/Luke458/qwen4-35b-exl3-rdna4.git
+cd qwen4-35b-exl3-rdna4
 bash tools/install.sh
 ```
 
@@ -41,8 +41,30 @@ separately, or use an existing copy:
 
 The endpoint is **`http://127.0.0.1:8000/v1`**; model ID is
 **`qwen38-27b-exl3`**. Defaults: 8192-token cache, one active sequence,
-256-token prefill chunks, 2048-token response cap, thinking disabled. The first
-request may compile additional kernels. Stop with Ctrl-C.
+256-token prefill chunks, 2048-token response cap, thinking disabled
+(`--cache-size` and `--max-response-tokens` change the cache and the cap). The
+first request may compile additional kernels. Stop with Ctrl-C.
+
+The launcher sets `EXL3_EXPANDABLE_SEGMENTS=0` unless `PYTORCH_CUDA_ALLOC_CONF`
+is set: the fork otherwise turns on expandable segments, which corrupted live
+weights with this ROCm torch build (see [QWEN4.md](QWEN4.md#findings)).
+
+### Qwen4-35B-A3B
+
+The same server loads
+[Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB):
+when the checkpoint's `config.json` names `Qwen4MoeForConditionalGeneration`,
+it registers `tools/qwen4_moe_compat.py` (the new architecture name mapped onto
+the fork's Qwen4Exp implementation) and the model ID defaults to
+**`qwen4-35b-a3b`**.
+
+```bash
+.venv/bin/python tools/serve.py --model ~/models/qwen4-35b-a3b-exl3-16gb --cache-size 32768
+```
+
+The model was tested on the fork's generator directly (25-28 tok/s decode, vs ~80
+through vLLM, see the [main README](../README.md)); serving it through this HTTP
+launcher has not been run yet. Details are in [QWEN4.md](QWEN4.md#standalone-exllamav3-path).
 
 > Serving is smoke-validated on gfx1201 (2026-09-24): health, models, chat,
 > streaming and API-key auth all pass end-to-end. Builds made before

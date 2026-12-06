@@ -2,6 +2,7 @@
 """Launch the existing ExLlamaV3 HTTP server with RX 9070 XT limits.
 
   .venv/bin/python tools/serve.py --model /path/to/Qwen3.8-27B-EXL3
+  .venv/bin/python tools/serve.py --model /path/to/Qwen4-35B-A3B-EXL3 --cache-size 32768
   .venv/bin/python tools/serve.py --model /path/to/model --inspect
 
 The installed ROCm extension is the default for a fresh build. Research runs
@@ -26,10 +27,20 @@ ROOT = Path(__file__).resolve().parents[1]
 VENDOR = ROOT / "vendor/rocm_exl3"
 SERVER_DIR = VENDOR / "rocm_tools/exl3_server"
 SERVER_FILE = SERVER_DIR / "server.py"
+QWEN4_COMPAT_FILE = Path(__file__).resolve().parent / "qwen4_moe_compat.py"
 # Generator.Job.prefill rounds chunks down to PAGE_SIZE=256. Below one page,
 # prefill_end stays at the starting position and the request spins indefinitely.
 # The earlier 128-token benchmark used direct Model.prefill instead.
 PREFILL_CHUNK_SIZE = 256
+# The generator's cache is allocated in PAGE_SIZE (256-token) pages.
+CACHE_PAGE_SIZE = 256
+DEFAULT_CACHE_SIZE = 8192
+DEFAULT_MAX_RESPONSE_TOKENS = 2048
+DEFAULT_SERVED_NAME = "qwen38-27b-exl3"
+# Qwen4-35B-A3B checkpoints name an architecture the pinned fork does not know; tools/qwen4_moe_compat.py
+# registers it against the fork's Qwen4Exp implementation.
+QWEN4_ARCH = "Qwen4MoeForConditionalGeneration"
+QWEN4_SERVED_NAME = "qwen4-35b-a3b"
 
 
 def sha256(path: Path) -> str:
@@ -81,12 +92,33 @@ def verified_binary(kind: str, candidate: Path | None) -> Path | None:
     return binary
 
 
+def model_architecture(model: Path) -> str | None:
+    """First entry of config.json's "architectures", or None if absent or unreadable."""
+    try:
+        config = json.loads((model / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    architectures = config.get("architectures") if isinstance(config, dict) else None
+    if isinstance(architectures, list) and architectures and isinstance(architectures[0], str):
+        return architectures[0]
+    return None
+
+
 def plan(args: argparse.Namespace, environ: dict[str, str]) -> dict:
     model = args.model.resolve()
     if not model.is_dir() or not (model / "config.json").is_file():
         raise ValueError(f"model directory must contain config.json: {model}")
     if not 1 <= args.port <= 65535:
         raise ValueError("port must be in 1..65535")
+    cache_size = getattr(args, "cache_size", DEFAULT_CACHE_SIZE)
+    if cache_size < CACHE_PAGE_SIZE or cache_size % CACHE_PAGE_SIZE:
+        raise ValueError(f"cache size must be a positive multiple of {CACHE_PAGE_SIZE} tokens")
+    max_response_tokens = getattr(args, "max_response_tokens", DEFAULT_MAX_RESPONSE_TOKENS)
+    if not 1 <= max_response_tokens <= cache_size:
+        raise ValueError("max response tokens must be in 1..cache size")
+    architecture = model_architecture(model)
+    qwen4 = architecture == QWEN4_ARCH
+    served_model_name = args.served_model_name or (QWEN4_SERVED_NAME if qwen4 else DEFAULT_SERVED_NAME)
     api_key = environ.get("EXL3_API_KEY", "")
     if not is_loopback(args.host) and not api_key:
         raise ValueError("binding beyond loopback requires EXL3_API_KEY in the environment")
@@ -96,9 +128,16 @@ def plan(args: argparse.Namespace, environ: dict[str, str]) -> dict:
     # EXL3_GEMV=0 routes decode away from GEMV; do not inherit that diagnostic
     # trap into a serving process.
     env.pop("EXL3_GEMV", None)
+    # The fork turns on expandable segments unless PYTORCH_CUDA_ALLOC_CONF is set. With this ROCm
+    # torch, releasing memory then overwrote live weights (Qwen4 trellis tensors changed after the
+    # first empty_cache; experiments/0029). An explicit allocator configuration is left alone.
+    if "PYTORCH_CUDA_ALLOC_CONF" not in environ:
+        env["EXL3_EXPANDABLE_SEGMENTS"] = "0"
     return {"model": model, "host": args.host, "port": args.port,
-            "served_model_name": args.served_model_name,
+            "served_model_name": served_model_name,
             "enable_thinking": args.enable_thinking,
+            "cache_size": cache_size, "max_response_tokens": max_response_tokens,
+            "architecture": architecture, "qwen4": qwen4,
             "api_key": api_key or None, "binary": binary, "backend": args.backend,
             "environment": env}
 
@@ -110,16 +149,16 @@ def server_args(settings: dict) -> argparse.Namespace:
 
     parser = argparse.ArgumentParser(allow_abbrev=False)
     model_init.add_args(parser, cache=True, add_sampling_args=True,
-                        add_draft_model_args=True, default_cache_size=8192,
+                        add_draft_model_args=True, default_cache_size=DEFAULT_CACHE_SIZE,
                         default_autosplit_max_batch_size=1,
                         default_chunk_size=256)
-    args = parser.parse_args(["-m", str(settings["model"]), "-cs", "8192",
+    args = parser.parse_args(["-m", str(settings["model"]), "-cs", str(settings["cache_size"]),
                               "-ambs", "1", "-chunk_size", "256"])
     args.host = settings["host"]
     args.port = settings["port"]
     args.api_key = settings["api_key"]
     args.served_model_name = settings["served_model_name"]
-    args.max_response_tokens = 2048
+    args.max_response_tokens = settings["max_response_tokens"]
     args.chat_template_kwargs = json.dumps({"enable_thinking": settings["enable_thinking"]})
     args.loop_window = 0
     args.loop_min_reps = 3
@@ -196,7 +235,12 @@ def main() -> None:
     parser.add_argument("--model", type=Path, required=True, help="EXL3 model directory")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--served-model-name", default="qwen38-27b-exl3")
+    parser.add_argument("--served-model-name", default=None,
+                        help=f"default: {DEFAULT_SERVED_NAME}, or {QWEN4_SERVED_NAME} for a Qwen4 MoE checkpoint")
+    parser.add_argument("--cache-size", type=int, default=DEFAULT_CACHE_SIZE,
+                        help=f"KV cache tokens, a multiple of {CACHE_PAGE_SIZE} (default {DEFAULT_CACHE_SIZE})")
+    parser.add_argument("--max-response-tokens", type=int, default=DEFAULT_MAX_RESPONSE_TOKENS,
+                        help=f"response cap in tokens (default {DEFAULT_MAX_RESPONSE_TOKENS})")
     parser.add_argument("--enable-thinking", action="store_true",
                         help="Enable Qwen thinking mode (off by default)")
     parser.add_argument("--backend", choices=("installed", "baseline", "candidate"),
@@ -212,12 +256,16 @@ def main() -> None:
         print(json.dumps({"model": str(settings["model"]), "host": settings["host"],
                           "port": settings["port"], "backend": settings["backend"],
                           "served_model_name": settings["served_model_name"],
+                          "architecture": settings["architecture"],
                           "enable_thinking": settings["enable_thinking"],
                           "binary": str(settings["binary"]) if settings["binary"] else "installed",
                           "api_key_configured": bool(settings["api_key"]),
-                          "cache_size": 8192, "max_batch_size": 1,
+                          "cache_size": settings["cache_size"], "max_batch_size": 1,
                           "loader_chunk_size": 256, "prefill_chunk_size": PREFILL_CHUNK_SIZE,
-                          "max_output_size": 1, "max_response_tokens": 2048,
+                          "max_output_size": 1,
+                          "max_response_tokens": settings["max_response_tokens"],
+                          "expandable_segments": settings["environment"].get(
+                              "EXL3_EXPANDABLE_SEGMENTS", "allocator config from environment"),
                           "int8_mode": 0}, indent=2))
         return
 
@@ -234,6 +282,13 @@ def main() -> None:
             raise SystemExit("selected extension is not first on Python's import path")
     elif importlib.util.find_spec("exllamav3_ext") is None:
         raise SystemExit("installed exllamav3_ext absent; build the ROCm backend first")
+
+    if settings["qwen4"]:
+        # by path, so tools/ does not go onto sys.path; register() imports the vendored exllamav3
+        compat_spec = importlib.util.spec_from_file_location("qwen4_moe_compat", QWEN4_COMPAT_FILE)
+        compat = importlib.util.module_from_spec(compat_spec)
+        compat_spec.loader.exec_module(compat)
+        compat.register()
 
     spec = importlib.util.spec_from_file_location("exl3_server", SERVER_FILE)
     if spec is None or spec.loader is None:
