@@ -42,7 +42,11 @@ import struct
 import warnings
 from dataclasses import dataclass
 
+import numpy as np
 import torch
+
+# EXL3_PLE_HOST_UNIQUE=0: dedup each step's n-gram ids with torch.unique on the GPU (the old path)
+_HOST_UNIQUE = os.environ.get("EXL3_PLE_HOST_UNIQUE", "1") != "0"
 
 ENV_ENABLE = "EXL3_PLE_MMAP"
 
@@ -282,6 +286,10 @@ def _embedding_cls():
             self._rows_dev = torch.empty((n, w), dtype=torch.int64, device=dev)
             self._uids_host = torch.empty(n, dtype=torch.int64, pin_memory=True)
             self._rows_host = torch.empty((n, self._row_bytes), dtype=torch.uint8, pin_memory=True)
+            if _HOST_UNIQUE:
+                self._ids_host = torch.empty(n, dtype=torch.int64, pin_memory=True)
+                self._inv_host = torch.empty(n, dtype=torch.int64, pin_memory=True)
+                self._inv_dev = torch.empty(n, dtype=torch.int64, device=dev)
 
         def weight_loader(self, param, loaded_weight, checkpoint_start=None):
             if self._bound:
@@ -339,11 +347,26 @@ def _embedding_cls():
                 return
             if n > self._max_tokens:
                 raise RuntimeError(f"PLE step of {n} tokens exceeds staging for {self._max_tokens}")
-            # torch.unique syncs the stream: the host waits for the previous step's sampled tokens
-            uids, inverse = torch.unique(ids.reshape(-1), sorted=True, return_inverse=True)
-            U = uids.numel()
-            host_uids = self._uids_host[:U]
-            host_uids.copy_(uids)  # blocking D2H; this sync also retires last step's H2D from _rows_host
+            if _HOST_UNIQUE:
+                # dedup on the CPU: torch.unique on the GPU loads ~37 MiB of sort code objects into VRAM that
+                # nothing else in a step needs (experiments/0030-vllm-main/qwen4_map.md, memory round 3)
+                N = ids.numel()
+                host_ids = self._ids_host[:N]
+                host_ids.copy_(ids.reshape(-1))  # blocking D2H; also retires last step's H2D copies
+                u_np, inv_np = np.unique(host_ids.numpy(), return_inverse=True)
+                U = u_np.shape[0]
+                host_uids = self._uids_host[:U]
+                host_uids.numpy()[:] = u_np
+                inv_host = self._inv_host[:N]
+                inv_host.numpy()[:] = inv_np.reshape(-1)
+                inverse = self._inv_dev[:N]
+                inverse.copy_(inv_host, non_blocking=True)
+            else:
+                # torch.unique syncs the stream: the host waits for the previous step's sampled tokens
+                uids, inverse = torch.unique(ids.reshape(-1), sorted=True, return_inverse=True)
+                U = uids.numel()
+                host_uids = self._uids_host[:U]
+                host_uids.copy_(uids)  # blocking D2H; this sync also retires last step's H2D from _rows_host
             rows_host = self._rows_host[:U]
             self._source.gather_sorted(host_uids, rows_host)
             rows_dev = self._rows_dev[:U]

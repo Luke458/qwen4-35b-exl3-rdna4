@@ -39,9 +39,15 @@ non-cooperative grid relies on co-residency for its barriers.
 """
 from __future__ import annotations
 
+import os
+
+import numpy as np
 import torch
 
 import exllamav3_ext as ext
+
+# EXL3_MOE_HOST_SORT=0: sort the prefill expert assignments on the GPU (torch.argsort, the old path)
+_HOST_SORT = os.environ.get("EXL3_MOE_HOST_SORT", "1") != "0"
 
 # multi-matrix GEMV slot limit (exl3_mgemv_try_launch: bszm <= 128); beyond it
 # exl3_mgemm would fall back to the cooperative kernel, which we never want here
@@ -281,10 +287,18 @@ class Exl3Experts:
         """Eager prefill: one host sync (per-expert counts), batched reconstruct tier."""
         M, H, I, E, k = x.shape[0], self.H, self.I, self.E, self.top_k
         dev = x.device
-        flat = ids.reshape(-1).to(torch.int64)
-        A = flat.numel()
-        order = torch.argsort(flat, stable=True)
-        counts = torch.bincount(flat, minlength=E)
+        if _HOST_SORT:
+            # the one host sync moves here: sort the (M * top_k) assignments on the CPU. torch.argsort on the
+            # GPU loads ~60 MiB of radix-sort code objects into VRAM for this alone (memory round 3)
+            flat_h = ids.reshape(-1).cpu().numpy()
+            A = flat_h.shape[0]
+            order = torch.from_numpy(np.argsort(flat_h, kind="stable")).to(dev)
+            cl = np.bincount(flat_h, minlength=E).tolist()
+        else:
+            flat = ids.reshape(-1).to(torch.int64)
+            A = flat.numel()
+            order = torch.argsort(flat, stable=True)
+            counts = torch.bincount(flat, minlength=E)
         # sentinel-extended sorted assignment tables: pads read token M (a zero row) with
         # weight 0 and land in the accumulator's sink row M
         tok_ext = torch.empty(A + 1, dtype=torch.int64, device=dev)
@@ -296,7 +310,8 @@ class Exl3Experts:
         x_ext[:M] = x
         acc = torch.zeros((M + 1, H), dtype=torch.float32, device=dev)
 
-        cl = counts.tolist()                           # host sync
+        if not _HOST_SORT:
+            cl = counts.tolist()                       # host sync
         starts, s = [], 0
         for c in cl:
             starts.append(s)

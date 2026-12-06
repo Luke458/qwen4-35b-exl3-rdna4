@@ -227,9 +227,12 @@ class Exl3Config(QuantizationConfig):
         # nested loaders (ConditionalGeneration -> CausalLM) each apply this mapper.
         from vllm.model_executor.models.utils import WeightsMapper
         mapper = QuantizationConfig.get_checkpoint_weight_mapper()
+        # EXL3_HC_EXL3 (qwen4.hc_exl3_mode) keeps the down (default) or down+up groups EXL3 instead.
         if any("hyper_connection.input_mix_weight_" in k for k in self.modules):
-            from .qwen4 import dequant_hc_weights
-            mapper = mapper | WeightsMapper(weights_transforms=[dequant_hc_weights])
+            from .qwen4 import hc_exl3_mode, make_hc_transform
+            mode = hc_exl3_mode()
+            mapper = mapper | WeightsMapper(weights_transforms=[
+                make_hc_transform(keep_down=mode != "0", keep_up=mode == "all")])
         return mapper
 
     def get_quant_method(self, layer: torch.nn.Module, prefix: str):
@@ -240,6 +243,10 @@ class Exl3Config(QuantizationConfig):
         if isinstance(layer, RoutedExperts):
             K = self._experts_K(prefix, layer.moe_config.num_logical_experts)
             return None if K is None else Exl3MoEMethod(self, layer.moe_config, K)
+        if isinstance(layer, LinearBase) and prefix.endswith("hyper_connection.input_mix_weight_down_block_inject"):
+            # only reached when qwen4.install_hc_exl3 handed this module the config (EXL3_HC_EXL3)
+            groups = self._groups_for(prefix[: -len("_block_inject")])
+            return UnquantizedLinearMethod() if groups is None else Exl3DenseTailLinearMethod(self, groups)
         if isinstance(layer, (LinearBase, ParallelLMHead)):
             groups = self._groups_for(prefix)
             if groups is None:
@@ -508,6 +515,51 @@ class Exl3LinearMethod(LinearMethodBase):
         raise NotImplementedError("exl3rocm: quantized input embeddings are not supported")
 
 
+class Exl3DenseTailLinearMethod(LinearMethodBase):
+    """A merged linear whose first output partition is one EXL3 group and whose remaining partitions
+    are dense rows: Qwen4's hyper-connection down+inject (256 EXL3 rows, 4 dense inject rows, 12 zero
+    padding rows). The dense rows are a [tail, k] `weight` parameter; the checkpoint's stacked
+    block_inject tensor (shard 1) loads into it."""
+
+    def __init__(self, config: Exl3Config, groups):
+        assert len(groups) == 1, groups
+        self.inner = Exl3LinearMethod(config, groups)
+
+    def create_weights(self, layer, input_size_per_partition, output_partition_sizes, input_size,
+                       output_size, params_dtype, **extra_weight_attrs):
+        parts = list(output_partition_sizes)
+        n = self.inner.groups[0][3]
+        assert parts[0] == n, f"exl3rocm: dense-tail partitions {parts} vs EXL3 width {n}"
+        self.inner.create_weights(layer, input_size_per_partition, [n], input_size, n, params_dtype)
+        tail = Parameter(torch.zeros(sum(parts[1:]), input_size_per_partition, dtype=params_dtype),
+                         requires_grad=False)
+
+        def load(param, w, shard_id=None, *args, **kwargs):
+            if shard_id is None:
+                shard_id = getattr(w, "shard_id", None)
+            assert isinstance(shard_id, int) and 1 <= shard_id < len(parts), \
+                f"exl3rocm: dense-tail shard {shard_id} (partitions {parts})"
+            off = sum(parts[1:shard_id])
+            assert tuple(w.shape) == (parts[shard_id], input_size_per_partition), tuple(w.shape)
+            param.data[off:off + w.shape[0]].copy_(w)
+
+        tail.weight_loader = load
+        layer.register_parameter("weight", tail)
+
+    def process_weights_after_loading(self, layer):
+        self.inner.process_weights_after_loading(layer)
+
+    def apply(self, layer, x, bias=None):
+        y = torch.ops.exl3rocm.linear_dense_tail(
+            x, layer.exl3_trellis_0, layer.exl3_suh_0, layer.exl3_svh_0, layer.exl3_K[0],
+            layer.exl3_is_mcg, layer.exl3_is_mul1, layer.weight)
+        if y.dtype != x.dtype:
+            y = y.to(x.dtype)
+        if bias is not None:
+            y = y + bias
+        return y
+
+
 def _make_moe_method_cls():
     # FusedMoEMethodBase pulls in the fused_moe package; defined lazily so importing the plugin
     # (every vLLM process, before platform init) stays light
@@ -624,9 +676,15 @@ def _install_cached_memory_trim():
     context, a larger request cannot reuse the smaller cached segments, and without expandable segments
     (they corrupt weights on this ROCm build) nothing returns them. At 56k tokens that was +0.68 GiB
     reserved for +0.16 GiB allocated. After a step, if more than EXL3_TRIM_CACHED_MB (default 256) is
-    cached but unused, release it. The check reads host-side counters only; the release syncs once."""
-    limit = int(os.environ.get("EXL3_TRIM_CACHED_MB", "256")) * 2**20
-    if limit <= 0:
+    cached but unused, release it. The check reads host-side counters only; the release syncs once.
+
+    Off by default since memory round 3 (EXL3_TRIM_CACHED_MB=0): the growing temporary was the QSA indexer's
+    logits, which now live in one persistent buffer (qwen4.install_qsa_logits_buffer), so reserved stays flat
+    without trimming; and once a trim had released memory, every later prefill step left another 4 MiB of
+    VRAM outside the torch allocator (no HSA allocation call involved, mechanism unknown), +390 MiB over two
+    48k prefills. Set a threshold (MiB) to turn it back on, e.g. for paths that still grow."""
+    limit = int(os.environ.get("EXL3_TRIM_CACHED_MB", "0")) * 2**20
+    if limit <= 0 and os.environ.get("EXL3_DEBUG_STEP_MEM") not in ("1", "2"):
         return
     try:
         from vllm.v1.worker.gpu.model_runner import GPUModelRunner
@@ -637,9 +695,39 @@ def _install_cached_memory_trim():
         return
 
     debug = os.environ.get("EXL3_DEBUG_STEP_MEM") == "1"
+    # =2: no sync (keeps async scheduling's overlap): host-side torch counters plus this process's own VRAM
+    # from its DRM fdinfo, which also counts memory outside the torch allocator
+    debug_nosync = os.environ.get("EXL3_DEBUG_STEP_MEM") == "2"
+    step = [0]
+    alog = os.open(os.environ["ALLOC_LOG"], os.O_WRONLY | os.O_CREAT | os.O_APPEND) \
+        if debug_nosync and os.environ.get("ALLOC_LOG") else None
+
+    def fdinfo_vram_mib():
+        seen, tot = set(), 0
+        for fd in os.listdir("/proc/self/fdinfo"):
+            try:
+                txt = open(f"/proc/self/fdinfo/{fd}").read()
+            except OSError:
+                continue
+            cid = re.search(r"drm-client-id:\s+(\d+)", txt)
+            v = re.search(r"drm-memory-vram:\s+(\d+)", txt)
+            if cid and v and cid.group(1) not in seen:
+                seen.add(cid.group(1))
+                tot += int(v.group(1))
+        return tot >> 10
 
     def execute_model(self, *args, **kwargs):
         out = orig(self, *args, **kwargs)
+        if debug_nosync and not torch.cuda.is_current_stream_capturing():
+            step[0] += 1
+            logger.info("exl3dbg step %d: allocated %d MiB, peak allocated %d, reserved %d, peak reserved %d, "
+                        "fdinfo %d, outside torch %d", step[0], torch.cuda.memory_allocated() >> 20,
+                        torch.cuda.max_memory_allocated() >> 20, torch.cuda.memory_reserved() >> 20,
+                        torch.cuda.max_memory_reserved() >> 20, fdinfo_vram_mib(),
+                        fdinfo_vram_mib() - (torch.cuda.memory_reserved() >> 20))
+            torch.cuda.reset_peak_memory_stats()
+            if alog is not None:  # step markers in the allocshim log (experiments/0030-vllm-main/allocshim)
+                os.write(alog, f"M step {step[0]} {fdinfo_vram_mib()} {torch.cuda.memory_reserved() >> 20}\n".encode())
         if debug and not torch.cuda.is_current_stream_capturing():
             torch.cuda.synchronize()
             free, total = torch.cuda.mem_get_info()
@@ -648,7 +736,7 @@ def _install_cached_memory_trim():
                         torch.cuda.memory_reserved() >> 20, torch.cuda.max_memory_reserved() >> 20,
                         (total - free) >> 20)
             torch.cuda.reset_peak_memory_stats()
-        if torch.cuda.memory_reserved() - torch.cuda.memory_allocated() > limit \
+        if limit > 0 and torch.cuda.memory_reserved() - torch.cuda.memory_allocated() > limit \
                 and not torch.cuda.is_current_stream_capturing():
             torch.cuda.empty_cache()
         return out
@@ -720,6 +808,43 @@ def _install_qwen4_ple():
 
     ple_layer.Qwen4ExpPLEPinnedHostEmbedding = RefusePinnedPLE
     ple_layer._exl3_pinned_refused = True
+
+
+def _install_qwen4_hc_exl3():
+    """Keep Qwen4's hyper-connection projections EXL3 (EXL3_HC_EXL3) and serve the QSA indexer's prefill
+    logits from one persistent buffer (EXL3_QSA_LOGITS_BUFFER); see qwen4.py."""
+    def quant_config():
+        from vllm.config import get_current_vllm_config_or_none
+        cfg = get_current_vllm_config_or_none()
+        qc = getattr(cfg, "quant_config", None)
+        return qc if isinstance(qc, Exl3Config) else None
+    try:
+        from . import qwen4
+        qwen4.install_hc_exl3(quant_config)
+        if os.environ.get("EXL3_QSA_LOGITS_BUFFER", "1") != "0":
+            qwen4.install_qsa_logits_buffer()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("exl3rocm: Qwen4 HC / QSA hooks unavailable: %r", e)
+
+
+def _install_warmup_without_logprobs():
+    """vLLM's kernel warmup samples with logprobs=5, prompt_logprobs=1 to exercise every sampler path.
+    The logprob top-k is the only user of torch.topk here, and its first call loads a 26 MiB code object
+    into VRAM for the life of the process. Warm up without logprobs, so that memory is only spent once a
+    request actually asks for logprobs (EXL3_WARMUP_LOGPROBS=1 keeps vLLM's warmup)."""
+    from vllm.sampling_params import SamplingParams
+    orig = SamplingParams.for_sampler_warmup
+    if getattr(orig, "_exl3", False):
+        return
+
+    def for_sampler_warmup():
+        sp = orig()
+        sp.logprobs = None
+        sp.prompt_logprobs = None
+        return sp
+
+    for_sampler_warmup._exl3 = True
+    SamplingParams.for_sampler_warmup = staticmethod(for_sampler_warmup)
 
 
 def _install_qwen4_drafter_hooks():
@@ -1396,6 +1521,8 @@ def register():
     if os.environ.get("EXL3_ROPE_CLAMP", "1") != "0":
         _install_rope_clamp()
     _install_kv_headroom_check()
+    from . import octave
+    octave.install()  # Octave KV: exact-window tables sized by max_num_seqs (EXL3_OCTAVE_TABLES)
     if os.environ.get("EXL3_PTH_PREFILL_DEQUANT", "1") != "0":
         _install_pth_prefill_dequant()
     if os.environ.get("EXL3_KV_INT4", "1") != "0":
@@ -1405,6 +1532,9 @@ def register():
     _install_shared_experts_same_stream()
     _install_cached_memory_trim()
     _install_qwen4_ple()
+    _install_qwen4_hc_exl3()
+    if os.environ.get("EXL3_WARMUP_LOGPROBS", "0") != "1":
+        _install_warmup_without_logprobs()
     _install_qwen4_drafter_hooks()
     _install_qwen4_processor_fallback()
     if os.environ.get("EXL3_KV_EMU_INT4") or os.environ.get("EXL3_KV_STATS") or os.environ.get("EXL3_KV_SAMPLES"):
