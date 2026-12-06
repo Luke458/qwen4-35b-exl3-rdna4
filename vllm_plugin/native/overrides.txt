@@ -1,0 +1,2 @@
+# Keep upstream (CUDA) triton out: triton-rocm provides the triton module for the ROCm torch wheels.
+triton; sys_platform == "never"

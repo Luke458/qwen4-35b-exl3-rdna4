@@ -1,0 +1,6 @@
+# torch stack for vLLM main on gfx1201: the ROCm 7.2 wheels from download.pytorch.org/whl/rocm7.2
+# (vLLM 7f302bd's build-system pins torch == 2.14.0). Used by tools/build_vllm_main.sh.
+torch==2.14.0+rocm7.2
+torchvision==0.29.0+rocm7.2
+torchaudio==2.11.0+rocm7.2
+triton-rocm==3.8.0

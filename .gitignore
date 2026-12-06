@@ -1,14 +1,28 @@
-# Local ROCm checkout and Python environment; recreated by the quickstart.
+# Local checkouts (vendor/rocm_exl3, vendor/vllm-main and its build tree, vendor/logs) and Python
+# environments (.venv for the standalone server, .venv-vllm for vLLM main); recreated by the build scripts.
 /vendor/
 /.venv/
+/.venv-vllm/
+/.venv*/
 /.locks/
 /.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+/.rocprofv3/
+/.agents/
+/.codex/
+/.claude/
 **/__pycache__/
 *.py[cod]
 *.egg-info/
 /build/
+/dist/
 *.so
 *.o
+*.whl
+# kernel-extension and vLLM build outputs if pointed inside the repo
+/exl3ext*/
+vllm_plugin/build/
 
 # Model weights, numerical traces, binaries and campaign history remain local.
 /artifacts/
@@ -16,7 +30,9 @@
 /models/
 *.safetensors
 *.npz
+*.pt.tmp
 *.log
+*.trace
 *.jsonl.tmp
 
 # Machine-specific measured inputs and historical working notes.
