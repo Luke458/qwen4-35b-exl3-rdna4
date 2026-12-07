@@ -12,6 +12,8 @@ of VRAM in use by the desktop during the measurements, subtracted from the "serv
 - [Findings](#findings)
 - [Octave KV cache](#octave-kv-cache)
 - [Memory](#memory) and [16 GB profiles](#16-gb-profiles)
+- [Streamed vision tower](#streamed-vision-tower), [CPU vision tower](#cpu-vision-tower), [DFlash2 drafter](#dflash2-drafter)
+- [256k: K/V in host RAM (HiSparse)](#256k-kv-in-host-ram-hisparse)
 - [Open issues](#open-issues)
 - [Standalone exllamav3 path](#standalone-exllamav3-path)
 
@@ -107,6 +109,12 @@ block than the cached ones, so the caching allocator mapped a new segment every 
 **Octave exact-window tables** (`exl3rocm/octave.py`). With an Octave KV cache, every QSA layer keeps fp16 shadow
 tables sized upstream for 256 sequences, ~36 MiB per layer whatever the context; the module sizes them by
 `max_num_seqs` (details and switches in [Octave KV cache](#octave-kv-cache)).
+
+**CPU vision tower** (`exl3rocm/vision_cpu.py`, `EXL3_VISION_CPU=1`, used by the `vision-64k` / `vision-128k`
+profiles). Details in [CPU vision tower](#cpu-vision-tower).
+
+**DFlash2 drafter support** (`exl3rocm/dflash.py`). Lets vLLM's DFlash2 speculator run against the EXL3 Qwen4
+target. Not used by any profile; see [DFlash2 drafter](#dflash2-drafter).
 
 **Cached-memory trim** (`plugin.py`, off by default). Without expandable segments (see below), memory freed after
 long prefills stays in the caching allocator. `EXL3_TRIM_CACHED_MB=<MiB>` releases it after any step that leaves
@@ -274,11 +282,40 @@ mapping new allocator segments, which is what the [QSA logits buffer](#plugin-pi
 160k fit below the 88k run's peak. Rows marked "no QSA buffer" or "before the memory round" predate those
 changes; the profile rows use the memory-round defaults (QSA buffer, no trim, host-side sort and unique).
 
-**Quality.** The upstream design notes list Octave's quality evaluation (GSM8K, NLL over a 380k-token document)
-as TBD. The checks here are the recall test above (5/5 at every length up to 155k tokens) and spot checks:
-with greedy sampling, the short "why is the sky blue" answer is word for word the same as with fp8, and a
-summary of a 3.5k-token document is worded differently from the fp8 one but correct; chat, tool calls and an image
-request through the server (`vision-32k`) behaved normally.
+**Quality.** The upstream design notes list Octave's quality evaluation as TBD, so it was measured here as
+KL divergence of the next-token distribution against an fp16 KV cache, teacher-forced
+(`experiments/0030-vllm-main/kv_kl.py`, results in `kl_results.md`). How it was run:
+- 36 probes: 28 short prompts (27-161 tokens: prose, code, maths, chat, raw-text continuation) and 8 long ones
+  (6.9k-28k tokens: source code, docs, licence texts, a 5-needle haystack).
+- fp16 KV generated a greedy continuation of up to 512 tokens per probe. Each format then replayed it with every
+  sampled token forced to the reference token, so each of the 17,205 scored positions is a real decode step
+  reading that format's cache.
+- KL is computed over the reference's top 32 tokens plus a tail bucket (a lower bound; converged to within 1%
+  against top 20 and top 64).
+
+| KV cache | mean KL, short (13,334 positions) | mean KL, long (3,871) | mean KL, all | top-1 agreement, all |
+|---|---:|---:|---:|---:|
+| fp16, second run (noise floor) | 0.00000 | 0.00458 | 0.00103 | 99.53% |
+| fp8 | 0.01124 | 0.00659 | 0.01020 | 97.55% |
+| `octave_k3v4` (the profiles) | 0.01651 | 0.01396 | 0.01593 | 97.04% |
+| `octave_k3v4` without the exact window (`EXL3_OCTAVE_EXACT=0`) | 0.02416 | 0.01704 | 0.02256 | 96.37% |
+| `octave_k3v4`, K/V in host RAM (`256k-host`'s path, exact ring) | 0.01651 | 0.01374 | 0.01588 | 96.99% |
+| `octave_k3v4`, K/V in host RAM, no exact ring | 0.02309 | 0.01558 | 0.02140 | 96.48% |
+| `octave_k3v4`, K/V in host RAM, exact ring, scored request starts from a prefix-cache hit | | 0.01362 | | 96.75% (long) |
+| `octave_k3v3` | 0.01923 | 0.01782 | 0.01892 | 96.73% |
+| `octave_k3v3_compact` | 0.02008 | 0.01939 | 0.01993 | 96.61% |
+
+- `octave_k3v4` has about 1.6x fp8's KL overall and 2.1x on long prompts, with 0.5 points lower top-1 agreement.
+- fp8 comes out close to the fp8 figure Strata publishes for its own engine (0.0080 there, 0.0102 here; different
+  model build and evaluation, so only ratios carry over). Strata's int8-K/4-bit-V cache (0.0101) and q4_0 (0.0113)
+  sit about 1.1-1.4x its fp8; Octave's 1.6x is in the same range.
+- Long prompts are not bit-reproducible even with fp16 KV: a second fp16 run differs from the first, with KL
+  0.0046 and 97.9% top-1 agreement. Short prompts fit in one 1,024-token prefill chunk and repeat bit for bit.
+  Against that floor, fp8's long-prompt KL is barely above noise, and Octave's is about 3x it.
+- Most of the short-prompt KL comes from open-ended prose and chat, which score 0.02-0.08 for every format, fp8
+  included. Code, maths and raw-text continuations stay at 0.001-0.01. Median KL is below 0.0002 everywhere.
+- Recall: five codes found at every length up to 155k tokens; on the 28k needle probe Octave's KL is 0.012
+  against a 0.0047 floor.
 
 **Speed vs fp8.** Same harness, current defaults, 48k profile, back to back (`ab_fp8.log`, `ab_octave_k3v4.log`):
 fp8 decodes at 78-80 tok/s and Octave at 72.5-73 (about 8% slower), the same gap at a 23-token prompt as at 3.5k,
@@ -350,11 +387,17 @@ except MTP; memory-round plugin defaults). "Peak" is the server's own VRAM (card
 
 | profile | KV cache | context | KV tokens | `EXL3_HC_EXL3` | peak | desktop allowance | decode | prefill |
 |---|---|---:|---:|---|---:|---:|---|---|
-| `64k` (default) | Octave, 480 MiB | 65,536 | 68,812 | `0` | **14,431 MiB** (62k prompt) | 1,469 MiB | 72 tok/s | 1,744 tok/s at 62k |
+| `64k` | Octave, 480 MiB | 65,536 | 68,812 | `0` | **14,431 MiB** (62k prompt) | 1,469 MiB | 72 tok/s | 1,744 tok/s at 62k |
 | `128k` | Octave, 900 MiB | 131,072 | 145,840 | `0` | **14,921 MiB** (125k) | 979 MiB | 71-73 tok/s | 1,740 tok/s at 125k |
 | `160k` | Octave, 1,150 MiB | 163,840 | 192,416 | `down` | **14,928 MiB** (155k) | 972 MiB | 70-71 tok/s | 1,689 tok/s at 155k |
+| `256k-host` (default; prefix caching) | Octave, 540 MiB GPU + 2 GiB host | 262,144 | 262,144 | `down` | **14,590 MiB** (250k prompt + 2 cached follow-ups) | 1,310 MiB | 67-68 tok/s; 62-63 tok/s at 250k | 1,420-1,580 tok/s at 250k |
+| `vision-256k-host` (GPU tower, weights streamed from host; prefix caching) | Octave, 540 MiB GPU + 2 GiB host | 262,144 | 262,144 | `down` | **14,711 MiB** (3 images, 250k prompt, follow-ups) | 1,189 MiB | 62-67 tok/s | 1,436 tok/s at 250k |
+| `mtp1-128k-host` (prefix caching, graphs for 1-2 tokens) | Octave, 440 MiB GPU + 2 GiB host | 131,072 | 131,072 | `down` | **15,054 MiB** (125k prompt + 2 cached follow-ups) | 846 MiB | 78-87 tok/s; 80 tok/s at 125k | 1,544 tok/s at 125k |
+| `2x64k-host` (two sequences, prefix caching, graphs for 1-2) | Octave, 500 MiB GPU + 2 GiB host | 65,536 | 65,536 each | `down` | **14,960 MiB** (two 60k prompts at once, follow-ups) | 940 MiB | 67 tok/s; 94.5 tok/s combined | ~1,540 tok/s combined at 60k |
 | `mtp1-64k` | Octave, 600 MiB | 65,536 | 69,905 | `down` | **14,815 MiB** (62k) | 1,085 MiB | 80-85 tok/s (91 at 30k on a 32k run); mean acceptance length 1.80 | 1,638 tok/s at 62k |
 | `vision-32k` | Octave, 300 MiB | 32,768 | 35,498 | `down` | **14,810 MiB** (server, image request) | 1,090 MiB | ~70 tok/s through the server (300 tokens incl. prefill) | |
+| `vision-64k` (CPU tower) | Octave, 480 MiB | 65,536 | 68,812 | `0` | **14,540 MiB** (62k prompt) | 1,360 MiB | 71-72 tok/s | 1,722 tok/s at 62k |
+| `vision-128k` (CPU tower) | Octave, 900 MiB | 131,072 | 145,840 | `0` | **14,990 MiB** (126k prompt, after 1 MP images) | 910 MiB | | |
 | `fp8-48k` | fp8, 672 MiB | 49,152 | 50,846 | `0` | **14,545 MiB** (48.8k) | 1,355 MiB | 79-80 tok/s | 1,514 tok/s at 48.8k |
 
 `vision-32k` was measured through the OpenAI server (`srv_oc_vis32k_hc`): the image request named all three
@@ -377,16 +420,210 @@ prefill figures are for the second long prompt after start; the first ran at 1.1
 compiled. Earlier measurements without the scratch limit: 40,960 tokens (640 MiB pool) peaked at 15,100 MiB and
 57,344 tokens (800 MiB) at 15,321 MiB.
 
+## Streamed vision tower
+
+`EXL3_VISION_STREAM=1` (`exl3rocm/vision_stream.py`, the `vision-256k-host` profile) runs the vision tower on the
+GPU but keeps its weights in pinned host memory. The tower loads and runs vLLM's startup encoder pass (a dummy 1 MP
+image, before the KV cache exists) on the GPU as usual; that pass then moves the parameters of the 27 blocks, the
+merger and the deepstack mergers (843 MiB) to pinned host memory and releases the VRAM. Afterwards each of those
+modules copies its weights in (stream-ordered, from pinned memory) right before it runs and drops them right after.
+The patch embedding and the position table stay on the GPU. The wrap is on each module's `forward`, not module
+hooks, because vLLM's compile decorator on the vision blocks calls `self.forward` directly.
+
+Measured at 256k with host K/V and prefix caching (`hs_vstream_256k`): a 640x480 image request took 1.0 s and a
+1 MP one 1.2 s (encode, prefill and 60 tokens; the CPU tower needs ~15 s for the 1 MP encode alone), all three
+answers correct; allocated VRAM after startup was 13,391 MiB vs 13,382 text-only; peak 14,711 MiB with images, a
+250k needle (5/5) and cached follow-ups, vs 14,726 with the CPU tower. Through the server (`srv_vstream_256k_host`)
+the image request took 1.7 s the first time (77 tokens) and 1.0 s cached. Encoder CUDA graphs must stay off (vLLM's
+default), since the weights move on every call.
+
+## CPU vision tower
+
+`EXL3_VISION_CPU=1` (`exl3rocm/vision_cpu.py`; the `vision-64k` and `vision-128k` profiles set it) runs the
+Qwen3-VL vision tower on the CPU, so its 0.83 GiB of bf16 weights and its activations never touch VRAM. The
+vision profiles then fit wherever the text profiles do. `vision-32k` keeps the tower on the GPU, for fast image
+encoding.
+
+How it works:
+- The tower is built under `torch.device("cpu")` in fp32, so the loader copies the bf16 checkpoint straight into
+  fp32 host tensors. On an AVX2 CPU without bf16/fp16 GEMM, fp32 was about 6x faster than either 16-bit type
+  (`EXL3_VISION_CPU_DTYPE` selects another).
+- Its linears get a plain `F.linear` method, its custom ops run their native paths, and ViT attention runs torch
+  SDPA per image.
+- The embeddings are copied back to the GPU in the model dtype.
+- Threads: physical cores by default (`EXL3_VISION_CPU_THREADS`).
+- A checkpoint with EXL3-quantized vision linears keeps the tower on the GPU, with a warning.
+
+Measured on a Ryzen 5 5600X (6 cores), offline (`vis_cpu_64k.log`, `vis_cpu_128k.log`, `vis_cpu_160k_hc.log`) and
+through `serve-qwen4.sh vision-64k` (`e2e_vis64k_img.log`; prefill: `vis_prefill_64k.log`):
+
+| image | tokens | CPU encode | GPU encode |
+|---|---:|---:|---:|
+| 1 MP (1024x1024) | 1,024 | 14.6-15.1 s | 0.10 s |
+| 0.5 MP | 512 | 6.3 s | 0.04 s |
+| 640x480 | 300 | 3.3-3.5 s | 0.03 s |
+
+- **Accuracy.** Against the GPU tower, the CPU embeddings have cosine similarity 0.99997 (per-token minimum 0.994)
+  and relative L2 error 0.8%. The test image's shapes and colors were named correctly every time.
+- **Cost.** Process RSS grows by about 2 GiB (fp32 weights and activations).
+- **Encoder cache.** vLLM caches the encoder output, so a repeated image is not encoded again.
+- **Peaks and speed.** Peaks are close to the text profiles: 14,540 MiB at 64k with a 62k prompt, and 14,990 at
+  128k after 1 MP images. Prefill (1,722 tok/s at 62k) and decode (71-72 tok/s) are the same as text-only. Recall
+  was 5/5 at 62k, 126k and 156k tokens.
+- **No 160k vision profile.** A 160k run (`EXL3_HC_EXL3=down`) peaked at 15,020 MiB, leaving the desktop only
+  880 MiB.
+- **Server check.** Through the server, chat, tool calls, a 3.5k-token summary and the image request all worked,
+  and the 300-token decode ran at 71.6 tok/s.
+
+## DFlash2 drafter
+
+[RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) is a 5-layer, 395M-param
+bf16 block drafter that reads the target's attention inputs at layers 20/24/28/32/36. vLLM main runs it as
+`--speculative-config '{"method": "dflash", "model": <dir>, "num_speculative_tokens": N, "kv_cache_dtype": "auto"}'`.
+The drafter keeps its own fp16 KV cache, because Octave has no head-size-128 backend. Strata (docs/QWEN4_35B.md
+there) taps the same tensors.
+
+`exl3rocm/dflash.py` adds what was missing:
+- **Taps.** vLLM's Qwen4 model does not implement the EAGLE-3 aux-hidden-state interface. The module adds it, and
+  the taps take `block_input` from the attention-side hyper-connection mix.
+- **Config guard.** The Qwen4 config guard rejects the "dflash" method; the module lets it through.
+- **Shared weights.** The drafter is built without a quant config, so it would make a dense 970 MiB lm_head copy.
+  The module gives its embedding and lm_head placeholders, so it shares the EXL3 target's (+757 MiB instead of
+  +1.7 GiB).
+- **fp16 overflow.** The drafter runs in the target's fp16 and overflows: layer 0's MLP output reaches inf, so
+  every draft was rejected. The fix multiplies the residual stream by 1/64 throughout. That is exact, because every
+  residual-stream norm is an RMSNorm, with its epsilon scaled by 1/64². With it, acceptance went from 0 to about
+  4 tokens per 7-token draft.
+- **Codebooks on the host.** The candidate selector's two codebooks (242 MiB) live in pinned host memory, read
+  through a UVA view.
+
+Results, 32k context, Octave KV, `EXL3_HC_EXL3=down`, CUDA graphs. Decode in tok/s, offline; acceptance is
+accepted tokens per draft position (`df_cmp_*.log`, `df_final.log`, `df_32k_n3.log`):
+
+| speculator | sky | code | story | chat | acceptance by position | peak |
+|---|---:|---:|---:|---:|---|---:|
+| MTP, 1 token | 80.5 | 90.6 | 66.1 | 79.7 | 76% | 14,557 MiB |
+| MTP, 2 tokens | 77.3 | 89.7 | 60.8 | 78.9 | 75% / 36% | 14,693 MiB |
+| MTP, 3 tokens | 62.4 | 81.1 | 51.9 | 68.2 | 74% / 36% / 11% | 14,727 MiB |
+| DFlash2, 2 tokens | 79.3 | 95.3 | 62.0 | 78.8 | 68% / 44% | 14,782 MiB |
+| DFlash2, 3 tokens | 75.2-75.3 | 100.5-100.6 | 44.6-54.6 | 62.1-76.2 | 68% / 43% / 25% | 14,799-14,965 MiB |
+
+- **Verdict.** DFlash2 is faster on code (+10% at 3 tokens) and slower or equal on prose. It needs an extra 0.8 GB
+  download and a little more VRAM. MTP-1 stays the speculative profile, and no profile uses DFlash2.
+- **Why verification limits it.** Each target verify step of 3-4 tokens runs the EXL3 GEMV kernels per token,
+  and the GDN layers' spec-decode state costs fixed KV per draft token (~30 layers x (1+n) x 2 MiB). With 7 tokens
+  that did not fit at 8k.
+- **Recall.** With 3 tokens at 32k, recall was 5/5 on a 30k prompt (14,965 MiB peak).
+
+## 256k: K/V in host RAM (HiSparse)
+
+vLLM main's HiSparse (experimental) keeps a sparse-attention model's main K/V in pinned host memory. The GPU keeps
+a write-back page cache of recent pages ("resident"), a per-request "hot" buffer with the rows the indexer
+selected, and the indexer's own keys; each decode step copies in only the selected rows that are missing, and
+prefill stages each layer's prefix from the host. vLLM wires it for the NVIDIA Qwen4 QSA backend. Its ROCm
+runtime and kernels build for gfx1201, but the AMD QSA owner (the one with the Octave cache) never calls them.
+`exl3rocm/hisparse_qsa.py` adds that wiring, following the NVIDIA path: the main K/V spec gets the SPARSE cache
+role, each QSA layer builds its HiSparse index group, the metadata builder adds HiSparse's batch fields, and
+`_run_qsa` runs Octave sparse attention over the resident view, the hot buffer or the staged prefix. It is enabled
+by `--kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":
+{"host_pool_gib":2}}'` (the `host2` mode in `serve-qwen4.sh`). Per token and QSA layer, the 496-byte Octave row
+moves to the host and the 64-byte indexer key stays on the GPU.
+
+What it took beyond the wiring (logs `hs_*.log` in experiments/0030-vllm-main):
+- **FULL decode graphs.** HiSparse captures decode as FULL CUDA graphs, so the decode path cannot branch in
+  Python on per-step residency; a first version did, the capture froze one branch, and recall fell to 0-2/5. As
+  upstream, pure decode now always goes through the hot buffer.
+- **Exact rows by logical position.** Octave's exact recent/sink rows are found by the cache slot a token was
+  written to, and hot or staged rows are read from other slots. Without them KL rises by about 35% (table above).
+  `exl3rocm/octave_exact.py` builds a copy of vLLM's sparse kernel (`geometry.hip`, patched at build time with
+  asserted edits, compiled on first use in ~15 s) whose exact lookup goes through a per-request ring keyed by
+  logical position; one more small kernel fills the ring. On the written slots it is bit-identical to the stock
+  kernel, and on scrambled hot rows it matches the stock kernel's result on the written slots
+  (`vllm_plugin/tools/check_octave_exact.py`). It costs 4 MiB per layer at one sequence and no measurable decode
+  time (67.9 vs 68.0 tok/s; 65.0-65.5 vs 65.8 at 60k). With it, KL equals the GPU cache's (0.0159).
+- **Allocator.** Upstream allocates each layer's prefill staging buffer (the whole prefix, ~126 MiB at 256k) per
+  chunk; the sizes grow every chunk, so the allocator kept mapping new segments until the watchdog fired. The
+  plugin stages into one buffer shared by all layers. Upstream's `gather_resident_rows` also builds a temporary
+  as large as the resident part of the prefix (42 MiB per layer at 85k tokens), a little larger every step: with
+  MTP at 128k, torch's reserved memory grew 40-60 MiB every ~4 chunks while allocated stayed flat (found with
+  `EXL3_HISPARSE_MEMLOG=1` and an allocator history, `EXL3_HISPARSE_MEMSNAP=<file>`). The plugin gathers in
+  fixed 32k-row pieces; reserved then stays flat through a 250k prefill, and the peak fell by 284 MiB (MTP,
+  128k) and 466 MiB (`256k-host`, 15,014 to 14,548). Releasing the cache more often made things worse (the
+  [outside-torch growth](#open-issues) after `empty_cache`); prefill steps still release it past 512 MiB free,
+  which no longer happens.
+- **GPU pool size.** HiSparse's logged "GPU + host KV cache size" is about 1.3x optimistic for one long request.
+  Each 2,112-token page keeps one indexer block, and holds 5 resident blocks (one per QSA group) until its host
+  copy completes, with about two pages in flight; the request's linear-attention state takes ~33 blocks. Short of
+  about 33 + C / 2,112 + 31 blocks (~2.07 MiB each) the scheduler preempts the request and re-prefills it from the
+  start, forever: a 360 MiB pool stalled at ~200k. 440 MiB (213 blocks) runs 256k.
+
+| run | GPU pool | host pool | prompt | peak | decode | prefill | recall | log |
+|---|---:|---:|---:|---:|---|---:|---|---|
+| 64k, graphs (`down`) | 300 MiB | 1 GiB | 60,029 | 14,234 MiB | 67-68 tok/s; 65 at 60k | 1,664 tok/s | 5/5 | `hs_ab1` |
+| `256k-host` (`down`), before the gather fix | 440 MiB | 2 GiB | 249,989 | 15,014 MiB | 68 tok/s; 62 at 250k | 1,577 tok/s | 5/5 | `hs_g256h` |
+| `256k-host` (`down`) | 440 MiB | 2 GiB | 249,989 | **14,548 MiB** | 67 tok/s; 63 at 250k | 1,580 tok/s | 5/5 | `hs_g256h_chunk` |
+| `256k-host` through the server | 440 MiB | 2 GiB | 3.5k | 14,308 MiB | 60-67 tok/s (300 tokens incl. prefill) | | chat, tools ok | `srv_256k_host` |
+| MTP-1, 64k | 300 MiB | 1 GiB | 60,029 | 14,775 MiB | 79-88 tok/s; 80 at 60k | 1,573 tok/s | 5/5 | `hs_mtp_g1` |
+| MTP-1, 128k, no prefix caching | 340 MiB | 2 GiB | 125,208 | 14,931 MiB | 78-87 tok/s; 80 at 125k | 1,566 tok/s | 5/5 | `hs_mtp_128k_chunk` |
+| MTP-1, 256k, no prefix caching | 460 MiB | 2 GiB | 249,989 | 15,125 MiB | 79-87 tok/s; 78 at 250k | 1,498 tok/s | 5/5 | `hs_mtp_256k` |
+| MTP-1, 256k, through the server | 460 MiB | 2 GiB | 3.5k | 14,903 MiB | 58-67 tok/s (300 tokens incl. prefill); acceptance length 1.70-1.73 | | chat, tools ok | `srv_mtp1_256k_host` |
+
+**MTP.** The MTP layer has its own QSA attention; the plugin's wrapper covers it like the 10 target layers (its
+own HiSparse index group and exact ring), and upstream's hot buffer already holds the 2-token verify step
+(`device_buffer_size` 6,153 rows). Nothing else was needed. Draft acceptance matches MTP on a GPU cache (76% on
+the short prompts), and the 11th layer only moves the host pool from 102 to 93 blocks per GiB. MTP costs ~580
+MiB at 256k (15,125 vs 14,548 MiB) and turns 62-63 tok/s at 250k into 78.
+
+**Prefix caching.** HiSparse supports vLLM's prefix cache, including the linear-attention checkpoints it needs
+for this hybrid model (the GDN state is kept at 2,112-token block boundaries, so hits are whole blocks). The exact
+ring needed one change: a request that starts after a cached prefix never writes those positions, so it could
+read the previous occupant of its ring row. The plugin hooks the model runner's `RequestState.add_request` (its
+rows are HiSparse's state rows): the row's recent entries are cleared, and its 4 sink entries kept only when
+both requests start with the same 4 tokens, since K/V at positions 0-3 depend on nothing else; the 63 positions
+before the hit are read packed until new tokens replace them. Measured (`hs_pc_*.log`):
+
+| run | pool | first turn | follow-up turns | peak |
+|---|---:|---|---|---:|
+| 64k, 60k needle | 300 MiB | 39.9 s prefill, 5/5 | 59,136 of ~60,100 tokens cached, 0.64-0.77 s, 5/5 | 14,328 MiB |
+| 256k, 250k needle | 540 MiB | 176.5 s prefill (busy desktop), 5/5 | 249,216 of ~250,100 cached, 1.4 s, 5/5 | 14,590 MiB |
+| 256k, CPU vision tower, 1 MP image first | 540 MiB | 175.9 s, 5/5 | 249,216 cached, 0.75 s, 5/5 | 14,726 MiB |
+
+KL with the scored request starting from a cache hit (`--prefix-caching` in `kv_kl.py`: each long probe is
+warmed first; 6,336-27,456 tokens cached) is 0.01362 on the long probes, vs 0.01374 without a hit and 0.01558
+without the ring. Prefill is about 4% slower with prefix caching (1,504 vs 1,563 tok/s at 60k, back to back) and
+decode the same; prefix caching needs a slightly larger pool (0.47 instead of 0.43 GiB minimum at 256k; 540 MiB
+used). Through the server, `256k-host` and `vision-256k-host` answered chat, tool calls and (vision) the test
+image correctly; the repeated 3.5k prompt hit the cache (4.3 instead of 5.7-6.0 s).
+
+**Two requests at once** (`--max-num-seqs 2`, 32k each, 320 MiB pool, prefix caching): two different 30k
+haystacks generated together both recalled 5/5, and two 300-token decodes ran at 78.6 tok/s combined (one
+stream: ~67; the EXL3 MoE kernels are per token). At 2 x 64k (`2x64k-host`: 500 MiB pool, graphs for batch sizes
+1-2) two 60k haystacks recalled 5/5 each, two decodes ran at 94.5 tok/s combined, and the peak was 14,960 MiB
+(`hs_meas_2x64k`); through the server the launcher's `--max-num-seqs 2` took effect and chat and tools worked.
+
+**MTP with prefix caching** (`mtp1-128k-host`): 125k needle 5/5, both follow-ups cached (124,608 tokens), peak
+15,054 MiB with a 440 MiB pool and graphs for 1-2 tokens (one sequence verifies at most 2 tokens per step, so the
+default size-4 graph is never used; dropping it saved ~266 MiB at the short-prompt peak at 32k and no decode
+speed: code 86.9 vs 87.1 tok/s). 512-token prefill chunks would save ~200 MiB more but cost a third of the prefill
+speed (1,009 vs ~1,500 tok/s), so the profile keeps 1,024. At 256k MTP with prefix caching needs a pool of at
+least 0.55 GiB (about 15.3 GiB peak with margin), too little desktop room for a profile.
+
+Limits: one or two requests at a time; MTP with prefix caching only to 128k; HiSparse itself is marked
+experimental upstream.
+
 ## Open issues
 
-- **Octave quality beyond recall.** Upstream has not published a quality evaluation yet, and the checks here are a
-  recall test up to 155k tokens plus spot checks ([Octave KV cache](#octave-kv-cache)). A perplexity or task
-  benchmark against fp8 on this checkpoint is still to do. Octave decode is ~8% slower than fp8 (73 vs 78-80 tok/s, a fixed
+- **Octave quality.** Measured as KL against fp16 KV ([Octave KV cache](#octave-kv-cache)): about 1.6x fp8's, 97.0%
+  vs 97.6% top-1 agreement. A task benchmark (GSM8K and similar) is still to do. Long prompts are not
+  bit-reproducible even with fp16 KV, which was not traced. Octave decode is ~8% slower than fp8 (73 vs 78-80 tok/s, a fixed
   per-step cost not yet profiled).
-- **Vision only at 32k.** The vision tower costs 0.84 GiB, so `vision-32k` is the largest vision profile measured;
-  it has been checked on one drawn test image (red square, blue circle, green triangle), described correctly.
-- **Concurrency and prefix caching.** The profiles run one sequence without prefix caching; neither has been
-  sized or validated for this model. The Octave tables would grow with `--max-num-seqs` (`octave.py`).
+- **Vision.** On the GPU the tower costs 0.84 GiB, so `vision-32k` is the largest GPU-tower profile. With the tower on
+  the CPU (`vision-64k`, `vision-128k`), a new 1 MP image takes ~15 s to encode. Checked on one drawn test image
+  (red square, blue circle, green triangle), described correctly every time.
+- **Concurrency and prefix caching.** Prefix caching runs in the host profiles without MTP
+  ([above](#256k-kv-in-host-ram-hisparse)); with the cache on the GPU, and with MTP on host K/V, it is untested or
+  unmeasured. Two sequences work on host K/V at 32k each, but no profile is sized for more than one. The Octave
+  tables and the exact ring grow with `--max-num-seqs` (`octave.py`, `hisparse_qsa.py`).
 - **torch.compile path.** vLLM main's default (torch.compile with piecewise graphs) still needs about 1 GiB more and
   was not investigated; the profiles use `VLLM_USE_BREAKABLE_CUDAGRAPH=1`.
 - **Unexplained VRAM growth outside torch after `empty_cache`.** After `torch.cuda.empty_cache()` has released

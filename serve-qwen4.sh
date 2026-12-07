@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
 # Serve Qwen4-35B-A3B (EXL3, Mia-AiLab 16 GB quant) with vLLM main and the exl3rocm plugin on a 16 GB gfx1201 card.
 #
-#   ./serve-qwen4.sh              64k context, text, Octave 3-4 bit KV cache     [default, most desktop headroom]
-#   ./serve-qwen4.sh 128k         128k context, text, Octave KV
-#   ./serve-qwen4.sh 160k         160k context, text, Octave KV (hyper-connection weights kept as EXL3, -3% decode)
+#   ./serve-qwen4.sh              = 256k-host: 256k context, text, attention K/V in 2 GiB of pinned host RAM
+#                                   (vLLM HiSparse), prefix caching (fast follow-up turns)            [default]
+#   ./serve-qwen4.sh 64k          64k context, text, Octave 3-4 bit KV cache all on the GPU (most desktop headroom,
+#                                 no HiSparse, no prefix caching)
+#   ./serve-qwen4.sh 128k         128k context, text, Octave KV on the GPU
+#   ./serve-qwen4.sh 160k         160k context, text, Octave KV on the GPU (hyper-connection weights kept as EXL3)
+#   ./serve-qwen4.sh vision-256k-host  256k, vision tower on the GPU (weights streamed from host RAM), K/V in host
+#                                 RAM, prefix caching
 #   ./serve-qwen4.sh mtp1-64k     64k context, MTP speculative decoding (fastest decode, ~80-85 tok/s)
-#   ./serve-qwen4.sh vision-32k   32k context with the vision tower
+#   ./serve-qwen4.sh mtp1-128k-host  128k context, MTP, K/V in host RAM, prefix caching (~80 tok/s at 125k)
+#   ./serve-qwen4.sh 2x64k-host   two requests at once, 64k each, K/V in host RAM, prefix caching
+#   ./serve-qwen4.sh vision-32k   32k context with the vision tower on the GPU (fast image encoding)
+#   ./serve-qwen4.sh vision-64k   64k context, vision tower on the CPU (~15 s per new 1 MP image, +2 GiB RAM)
+#   ./serve-qwen4.sh vision-128k  128k context, vision tower on the CPU
 #   ./serve-qwen4.sh fp8-48k      48k context, text, fp8 KV cache (the 8-bit alternative to Octave)
 #   ./serve-qwen4.sh --list       list the profiles with their measured VRAM
 #   ./serve-qwen4.sh 64k --generation-config vllm   extra arguments are passed to `vllm serve`
@@ -23,6 +32,19 @@ HERE=$(dirname "$(realpath "$0")")
 # mode: text   = --language-model-only, EXL3_TEXT_ONLY=1, CUDA graphs captured for batch size 1 only
 #       mtp1   = text plus MTP with one draft token (graphs at vLLM's sizes: the verify step needs them)
 #       vision = vision tower loaded (EXL3_TEXT_ONLY=0, images capped at 1 MP), graphs for batch size 1 only
+#       hostN  = text, with the QSA layers' main K/V in N GiB of pinned host RAM (vLLM's HiSparse): the GPU keeps
+#                only the indexer keys and a small page cache, so the KV pool no longer grows with the context
+#                and prefix caching is on (a follow-up turn re-reads only what is new; exl3rocm/hisparse_qsa.py)
+#       mtp1hostN = mtp1 and hostN together (the MTP layer's QSA K/V goes to the host pool too), graphs for 1-2
+#                tokens (one sequence plus one draft token), prefix caching on
+#       duohostN = hostN with two sequences at once (--max-num-seqs 2), graphs for batch sizes 1-2
+#       visioncpuhostN = visioncpu and hostN together, prefix caching on
+#       visionstreamhostN = hostN with the vision tower on the GPU, its weights in pinned host RAM and copied in block
+#                by block per image (EXL3_VISION_STREAM=1, exl3rocm/vision_stream.py): ~1 s per 1 MP image, ~10 MiB
+#                of VRAM for the tower between images; prefix caching on
+#       visioncpu = vision, with the tower on the CPU in fp32 (EXL3_VISION_CPU=1): no VRAM for its 0.83 GiB of
+#                weights or its activations; ~15 s per new 1 MP image, ~6 s at 0.5 MP, ~3.4 s at 640x480 on a
+#                6-core Ryzen 5 5600X (a repeated image is served from vLLM's encoder cache)
 # octave_k3v4 is vLLM's Octave KV cache (3-bit K with a 4-bit RoPE block, 4-bit V; ~1.8x the tokens of fp8 per
 # byte). EXL3_HC_EXL3=down keeps the hyper-connection down-projection as EXL3 (~300 MiB lower peak, ~3% slower
 # decode). "server peak" is the server's own VRAM at its highest (card peak minus the desktop's baseline) with a
@@ -30,8 +52,14 @@ HERE=$(dirname "$(realpath "$0")")
 #   64k         14,431 MiB  62k-token prompt          (oc_64k_safe.log)
 #   128k        14,921 MiB  125k-token prompt         (oc_k3v4_128k.log)
 #   160k        14,928 MiB  155k-token prompt         (oc_k3v4_160k_hc.log)
+#   256k-host   14,590 MiB  250k-token prompt + 2 cached follow-ups, 2 GiB pinned host KV (hs_pc_256k.log)
+#   vision-256k-host 14,711 MiB  images, then a 250k-token prompt + 2 cached follow-ups (hs_vstream_256k.log)
 #   mtp1-64k    14,815 MiB  62k-token prompt          (oc_mtp1_64k.log)
+#   mtp1-128k-host 15,054 MiB  125k-token prompt + 2 cached follow-ups (hs_meas_mtp128_pc.log)
+#   2x64k-host  14,960 MiB  two 60k-token prompts at once, then follow-ups (hs_meas_2x64k.log)
 #   vision-32k  14,810 MiB  server, with an image     (srv_oc_vis32k_hc.log)
+#   vision-64k  14,540 MiB  62k-token prompt, CPU tower loaded (vis_prefill_64k.log; with 1 MP images 14,500, vis_cpu_64k.log)
+#   vision-128k 14,990 MiB  126k-token prompt + 1 MP image (vis_cpu_128k.log)
 #   fp8-48k     14,545 MiB  48.8k-token prompt        (mr_fin_48.log)
 # The headroom check below allows the desktop 15,900 MiB minus the peak (15,900 MiB of the card's 16,304 is the
 # line the test watchdog enforced). To add a profile, add a line here (a new mode also needs a case below).
@@ -39,21 +67,28 @@ PROFILES=(
   "64k        |  65536 |  503316480 | 14431 | octave_k3v4 | 0    | text"
   "128k       | 131072 |  943718400 | 14921 | octave_k3v4 | 0    | text"
   "160k       | 163840 | 1205862400 | 14928 | octave_k3v4 | down | text"
+  "256k-host  | 262144 |  566231040 | 14590 | octave_k3v4 | down | host2"
   "mtp1-64k   |  65536 |  629145600 | 14815 | octave_k3v4 | down | mtp1"
+  "mtp1-128k-host | 131072 | 461373440 | 15054 | octave_k3v4 | down | mtp1host2"
+  "2x64k-host | 65536 | 524288000 | 14960 | octave_k3v4 | down | duohost2"
   "vision-32k |  32768 |  314572800 | 14810 | octave_k3v4 | down | vision"
+  "vision-64k |  65536 |  503316480 | 14540 | octave_k3v4 | 0    | visioncpu"
+  "vision-128k| 131072 |  943718400 | 14990 | octave_k3v4 | 0    | visioncpu"
+  "vision-256k-host | 262144 | 566231040 | 14711 | octave_k3v4 | down | visionstreamhost2"
   "fp8-48k    |  49152 |  704643072 | 14545 | fp8         | 0    | text"
 )
-DEFAULT_PROFILE=64k
+DEFAULT_PROFILE=256k-host
 VRAM_LIMIT_MIB=15900
 CAPTURE_1='{"cudagraph_capture_sizes":[1]}'
+CAPTURE_12='{"cudagraph_capture_sizes":[1,2]}'
 MTP_1='{"method":"mtp","num_speculative_tokens":1}'
 # Common to every profile (measured working set, experiments/0030-vllm-main):
-#   one sequence; no prefix caching; 1,024-token prefill chunks.
+#   one sequence; 1,024-token prefill chunks; no prefix caching except in the host modes (PREFIX_ARGS).
 #   --tokenizer-mode hf: vLLM's default qwen4 tokenizer mode rejects chat requests ("requires native chat
 #   encoding"); in hf mode the plugin loads the checkpoint's tokenizer.json, since the checkpoint ships no
 #   tokenization_qwen4.py.
 COMMON_ARGS=(
-  --max-num-seqs 1 --no-enable-prefix-caching --max-num-batched-tokens 1024
+  --max-num-seqs 1 --max-num-batched-tokens 1024
   --tokenizer-mode hf
   --reasoning-parser qwen4 --enable-auto-tool-choice --tool-call-parser qwen4
 )
@@ -69,13 +104,13 @@ SERVED_NAME=qwen4-35b-a3b
 
 trim() { local s=$1; s=${s#"${s%%[![:space:]]*}"}; echo "${s%"${s##*[![:space:]]}"}"; }
 list_profiles() {
-  printf '%-11s %8s %12s %12s %9s %10s  %-6s %s\n' profile context "KV dtype" "KV pool MiB" "peak MiB" \
+  printf '%-17s %8s %12s %12s %9s %10s  %-17s %s\n' profile context "KV dtype" "KV pool MiB" "peak MiB" \
     "desktop" mode EXL3_HC_EXL3
   local line name ctx kv peak dtype hc mode
   for line in "${PROFILES[@]}"; do
     IFS='|' read -r name ctx kv peak dtype hc mode <<< "$line"
     peak=$(trim "$peak")
-    printf '%-11s %8s %12s %12s %9s %10s  %-6s %s\n' "$(trim "$name")" "$(trim "$ctx")" "$(trim "$dtype")" \
+    printf '%-17s %8s %12s %12s %9s %10s  %-17s %s\n' "$(trim "$name")" "$(trim "$ctx")" "$(trim "$dtype")" \
       "$(( $(trim "$kv") / 1048576 ))" "$peak" "<=$(( VRAM_LIMIT_MIB - peak ))" "$(trim "$mode")" "$(trim "$hc")"
   done
   echo "desktop: VRAM other apps may use (MiB) while the server is at its peak, keeping the card under ${VRAM_LIMIT_MIB} MiB"
@@ -84,7 +119,7 @@ list_profiles() {
 PROFILE=${1:-$DEFAULT_PROFILE}
 [ $# -gt 0 ] && shift
 case "$PROFILE" in
-  -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   --list) list_profiles; exit 0 ;;
 esac
 CTX='' KV_BYTES='' PEAK='' KV_DTYPE='' HC='' MODE=''
@@ -98,10 +133,34 @@ done
 if [ -z "$CTX" ]; then
   echo "unknown profile '$PROFILE'; profiles:" >&2; list_profiles >&2; exit 2
 fi
+PREFIX_ARGS=(--no-enable-prefix-caching)
 case "$MODE" in
   text)   export EXL3_TEXT_ONLY=1; MODE_ARGS=(--language-model-only --compilation-config "$CAPTURE_1") ;;
   mtp1)   export EXL3_TEXT_ONLY=1; MODE_ARGS=(--language-model-only --speculative-config "$MTP_1") ;;
   vision) export EXL3_TEXT_ONLY=0; MODE_ARGS=(--compilation-config "$CAPTURE_1") ;;
+  visioncpu) export EXL3_TEXT_ONLY=0 EXL3_VISION_CPU=1; MODE_ARGS=(--compilation-config "$CAPTURE_1") ;;
+  host[0-9]*|mtp1host[0-9]*|duohost[0-9]*|visioncpuhost[0-9]*|visionstreamhost[0-9]*)  # QSA main K/V in a pinned host pool of N GiB (HiSparse)
+    HOST_GIB=${MODE##*host}
+    case "$MODE" in
+      mtp1*) export EXL3_TEXT_ONLY=1
+        SPEC_ARGS=(--language-model-only --speculative-config "$MTP_1" --compilation-config "$CAPTURE_12")
+        PREFIX_ARGS=(--enable-prefix-caching) ;;
+      duo*) export EXL3_TEXT_ONLY=1
+        SPEC_ARGS=(--language-model-only --max-num-seqs 2 --compilation-config "$CAPTURE_12")
+        PREFIX_ARGS=(--enable-prefix-caching) ;;
+      visioncpu*) export EXL3_TEXT_ONLY=0 EXL3_VISION_CPU=1; SPEC_ARGS=(--compilation-config "$CAPTURE_1")
+        PREFIX_ARGS=(--enable-prefix-caching) ;;
+      visionstream*) export EXL3_TEXT_ONLY=0 EXL3_VISION_STREAM=1; SPEC_ARGS=(--compilation-config "$CAPTURE_1")
+        PREFIX_ARGS=(--enable-prefix-caching) ;;
+      *) export EXL3_TEXT_ONLY=1; SPEC_ARGS=(--language-model-only --compilation-config "$CAPTURE_1")
+        PREFIX_ARGS=(--enable-prefix-caching) ;;
+    esac
+    MODE_ARGS=("${SPEC_ARGS[@]}"
+      --kv-transfer-config "{\"kv_connector\":\"HiSparseConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"host_pool_gib\":$HOST_GIB}}")
+    MEM_AVAIL_GIB=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo 2>/dev/null || echo 0)
+    if [ "${MEM_AVAIL_GIB:-0}" -gt 0 ] && [ "$MEM_AVAIL_GIB" -lt $(( HOST_GIB + 8 )) ]; then
+      echo "warning: $PROFILE pins ${HOST_GIB} GiB of host RAM plus ~6 GiB for the server; ${MEM_AVAIL_GIB} GiB available" >&2
+    fi ;;
   *) echo "profile $PROFILE has an unknown mode '$MODE'" >&2; exit 2 ;;
 esac
 if [ -n "${EXL3_HC_EXL3:-}" ] && [ "$EXL3_HC_EXL3" != "$HC" ]; then
@@ -154,4 +213,4 @@ fi
 echo "starting $PROFILE profile ($CTX tokens, $MODE, $KV_DTYPE KV); ~30 s with the checkpoint in the page cache, longer from a cold disk"
 echo "endpoint: http://127.0.0.1:8000/v1  model: $SERVED_NAME  (ready when vLLM logs 'Application startup complete')"
 exec "$HERE/vllm_plugin/run_exl3_native.sh" "$MODEL_DIR" "$SERVED_NAME" \
-  "${COMMON_ARGS[@]}" "${MODE_ARGS[@]}" --kv-cache-dtype "$KV_DTYPE" --max-model-len "$CTX" --kv-cache-memory-bytes "$KV_BYTES" "$@"
+  "${COMMON_ARGS[@]}" "${PREFIX_ARGS[@]}" "${MODE_ARGS[@]}" --kv-cache-dtype "$KV_DTYPE" --max-model-len "$CTX" --kv-cache-memory-bytes "$KV_BYTES" "$@"

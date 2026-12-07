@@ -39,7 +39,31 @@ def table_sizes(max_num_seqs: int) -> tuple[int, int]:
     return window, sinks
 
 
+def _install_no_exact() -> None:
+    """EXL3_OCTAVE_EXACT=0 (experiment): sparse decode ignores the exact tables and reads every selected
+    position from the packed cache (measures what the exact window is worth)."""
+    from vllm.v1.attention.ops.rocm_octave_rdna4 import hip
+
+    orig = hip.HipOctave.decode_sparse
+    if getattr(orig, "_exl3_no_exact", False):
+        return
+
+    @functools.wraps(orig)
+    def decode_sparse(self, *args, **kwargs):
+        kwargs["positions"] = None
+        return orig(self, *args, **kwargs)
+
+    decode_sparse._exl3_no_exact = True
+    hip.HipOctave.decode_sparse = decode_sparse
+    logger.warning("exl3rocm: EXL3_OCTAVE_EXACT=0: Octave sparse decode without exact recent/sink rows")
+
+
 def install() -> None:
+    if os.environ.get("EXL3_OCTAVE_EXACT", "1") == "0":
+        try:
+            _install_no_exact()
+        except Exception as e:
+            logger.warning("exl3rocm: EXL3_OCTAVE_EXACT=0 not applied: %s", e)
     if os.environ.get("EXL3_OCTAVE_TABLES", "1") == "0":
         return
     try:

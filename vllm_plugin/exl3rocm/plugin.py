@@ -1515,6 +1515,10 @@ def register():
     from . import ops  # noqa: F401  (registers torch.ops.exl3rocm.linear)
     _install_fp8_embedding_hook()  # fp8 or host embedding; a no-op unless the checkpoint config asks for one
     _install_visual_qkv_filter()
+    from . import vision_cpu
+    vision_cpu.install()  # EXL3_VISION_CPU=1: vision tower on the CPU (default off)
+    from . import vision_stream
+    vision_stream.install()  # EXL3_VISION_STREAM=1: tower on the GPU, weights streamed from host (default off)
     if os.environ.get("EXL3_DRAFT_VOCAB_BLOCKS", "640") != "0":
         _install_draft_logits_patch()
     _install_drafter_placeholder_hook()
@@ -1523,6 +1527,8 @@ def register():
     _install_kv_headroom_check()
     from . import octave
     octave.install()  # Octave KV: exact-window tables sized by max_num_seqs (EXL3_OCTAVE_TABLES)
+    from . import hisparse_qsa
+    hisparse_qsa.install()  # host-RAM QSA K/V through vLLM's HiSparse (only with HiSparseConnector)
     if os.environ.get("EXL3_PTH_PREFILL_DEQUANT", "1") != "0":
         _install_pth_prefill_dequant()
     if os.environ.get("EXL3_KV_INT4", "1") != "0":
@@ -1536,6 +1542,8 @@ def register():
     if os.environ.get("EXL3_WARMUP_LOGPROBS", "0") != "1":
         _install_warmup_without_logprobs()
     _install_qwen4_drafter_hooks()
+    from . import dflash
+    dflash.install()  # Qwen4 DFlash2 drafter taps (EXL3_DFLASH_TAPS)
     _install_qwen4_processor_fallback()
     if os.environ.get("EXL3_KV_EMU_INT4") or os.environ.get("EXL3_KV_STATS") or os.environ.get("EXL3_KV_SAMPLES"):
         _install_kv_int4_emulation(os.environ.get("EXL3_KV_EMU_INT4", ""))

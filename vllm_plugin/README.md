@@ -26,6 +26,12 @@ Status: experimental. Tested with two checkpoints on one GPU: Mia-AiLab's Qwen4-
 | `exl3rocm/moe_ops.py` | routed-expert compute for EXL3 MoE layers (graph-safe GEMV path for decode, batched reconstruct path for prefill) |
 | `exl3rocm/qwen4.py` | EXL3 dequantization of Qwen4's hyper-connection weights into dense tensors while loading |
 | `exl3rocm/qwen4_ngram.py` | Qwen4's 38 GiB PLE n-gram table served from the checkpoint files through the page cache (ROCm) |
+| `exl3rocm/octave.py` | Octave KV exact-window tables sized by `max_num_seqs` |
+| `exl3rocm/vision_cpu.py` | `EXL3_VISION_CPU=1`: the Qwen3-VL vision tower on the CPU in fp32 (the `vision-64k` / `vision-128k` profiles) |
+| `exl3rocm/dflash.py` | DFlash2 drafter support for Qwen4 (target taps, shared EXL3 head, fp16 residual scaling, host codebooks); no profile uses it |
+| `exl3rocm/vision_stream.py` | `EXL3_VISION_STREAM=1`: the vision tower on the GPU with its weights in pinned host memory, copied in block by block per image (the `vision-256k-host` profile) |
+| `exl3rocm/hisparse_qsa.py` | Qwen4 QSA main K/V in pinned host RAM through vLLM's HiSparse on the AMD/Octave path (the `*-host` profiles, with or without MTP); shared prefill staging, chunked resident gather, allocator trim, exact-ring reset on request admission (prefix caching); env: `EXL3_HISPARSE_EXACT=0` (no exact ring), `EXL3_HISPARSE_TRIM_MIB`, `EXL3_HISPARSE_PERSISTENT_STAGING=0`, `EXL3_HISPARSE_MEMLOG=N` (memory log) |
+| `exl3rocm/octave_exact.py`, `exl3rocm/csrc/octave_exact/` | Octave sparse attention with exact recent/sink rows keyed by logical position (for HiSparse's hot and staged rows): vLLM's `geometry.hip` patched at build time, JIT-built on first use into `~/.cache/exl3rocm` |
 | `exl3rocm/kv_dequant.py` | Triton gather + dequantize of 8-bit and 4-bit KV blocks for prefill attention |
 | `exl3rocm/kv_int4.py` | 4-bit KV cache (`int4_per_token_head`): cache write, decode / MTP-verify attention, prefill |
 | `exl3rocm/kv_means.pt` | per-layer K/V channel means that center the 4-bit cache (from `tools/calib_kv_means.py`) |
@@ -37,6 +43,7 @@ Status: experimental. Tested with two checkpoints on one GPU: Mia-AiLab's Qwen4-
 | `tools/build_ext_in_image.sh` | legacy: build the kernel extension against the 0.28 image's torch |
 | `tools/run_base_server.sh` | launcher for unquantized models (engine baselines) |
 | `tools/bench_client.py` | single-stream decode benchmark (OpenAI API) |
+| `tools/check_octave_exact.py` | GPU check: the exact-ring kernel and ring store against vLLM's stock Octave sparse kernel |
 | `tools/longctx_bench.py`, `tools/concurrency_bench.py` | long-prompt prefill/decode, concurrent streams |
 | `tools/mem_probe.sh` | start a profile, report KV capacity and peak VRAM under stress |
 | `tools/calib_kv_means.py` | recompute `kv_means.pt` (run inside the image) |
@@ -70,20 +77,24 @@ builds bit for bit.
 ## Qwen4-35B-A3B on vLLM main (measured 2026-12-06/07)
 
 Profiles, flags and measurements are in `../serve-qwen4.sh` and [`docs/QWEN4.md`](../docs/QWEN4.md#16-gb-profiles).
-Common flags: `--max-num-seqs 1 --no-enable-prefix-caching --max-num-batched-tokens 1024 --tokenizer-mode hf
+Common flags: `--max-num-seqs 1 --max-num-batched-tokens 1024 --tokenizer-mode hf
 --reasoning-parser qwen4 --enable-auto-tool-choice --tool-call-parser qwen4`, with `VLLM_USE_BREAKABLE_CUDAGRAPH=1`,
-`EXL3_EXPANDABLE_SEGMENTS=0` and `HSA_SCRATCH_SINGLE_LIMIT=33554432`. Text profiles add `--language-model-only` and
+`EXL3_EXPANDABLE_SEGMENTS=0` and `HSA_SCRATCH_SINGLE_LIMIT=33554432`. All but the host profiles add `--no-enable-prefix-caching`. Text profiles add `--language-model-only` and
 `EXL3_TEXT_ONLY=1`; all but the MTP profile add `--compilation-config '{"cudagraph_capture_sizes":[1]}'`.
 "Peak" is the server's own VRAM with a near-full prompt; the desktop allowance is 15,900 MiB minus it.
 
 | profile | KV flags | other flags / env | peak | decode |
 |---|---|---|---:|---|
-| `64k` (default) | `--kv-cache-dtype octave_k3v4 --max-model-len 65536 --kv-cache-memory-bytes 503316480` | | 14,431 MiB | 72 tok/s |
+| `256k-host` (default) | `octave_k3v4`, `262144`, `566231040` | `--enable-prefix-caching --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":2}}'`, `EXL3_HC_EXL3=down` | 14,590 MiB | 67-68 tok/s |
+| `64k` | `--kv-cache-dtype octave_k3v4 --max-model-len 65536 --kv-cache-memory-bytes 503316480` | | 14,431 MiB | 72 tok/s |
 | `128k` | `octave_k3v4`, `131072`, `943718400` | | 14,921 MiB | 71-73 tok/s |
 | `160k` | `octave_k3v4`, `163840`, `1205862400` | `EXL3_HC_EXL3=down` | 14,928 MiB | 70-71 tok/s |
 | `mtp1-64k` | `octave_k3v4`, `65536`, `629145600` | `--speculative-config '{"method":"mtp","num_speculative_tokens":1}'`, no capture override, `EXL3_HC_EXL3=down` | 14,815 MiB | 80-85 tok/s |
 | `vision-32k` | `octave_k3v4`, `32768`, `314572800` | no `--language-model-only`, `EXL3_TEXT_ONLY=0`, `EXL3_HC_EXL3=down` | 14,810 MiB | ~70 tok/s (server) |
 | `fp8-48k` | `fp8`, `49152`, `704643072` | | 14,545 MiB | 79-80 tok/s |
+
+`serve-qwen4.sh --list` shows every profile, including the other host RAM ones (`vision-256k-host`, `mtp1-128k-host`,
+`2x64k-host`) and the CPU vision tower profiles; their flags are built in the script's mode cases.
 
 Qwen4 switches (defaults in parentheses):
 - `EXL3_HOST_EMBEDDING` (auto: on for Qwen4): input embedding in pinned host memory, read through UVA (-966 MiB VRAM);
