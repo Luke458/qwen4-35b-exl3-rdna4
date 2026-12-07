@@ -82,14 +82,16 @@ Common flags: `--max-num-seqs 1 --max-num-batched-tokens 1024 --tokenizer-mode h
 `EXL3_EXPANDABLE_SEGMENTS=0` and `HSA_SCRATCH_SINGLE_LIMIT=33554432`. All but the host profiles add `--no-enable-prefix-caching`. Text profiles add `--language-model-only` and
 `EXL3_TEXT_ONLY=1`; all but the MTP profile add `--compilation-config '{"cudagraph_capture_sizes":[1]}'`.
 "Peak" is the server's own VRAM with a near-full prompt; the desktop allowance is 15,900 MiB minus it.
+Decode figures in bold were measured with the decode fusions (2026-12-08, `bench_client.py` median); the others
+predate them, which added 20-26% where measured ([docs/QWEN4.md](../docs/QWEN4.md#decode-fusions)).
 
 | profile | KV flags | other flags / env | peak | decode |
 |---|---|---|---:|---|
-| `256k-host` (default) | `octave_k3v4`, `262144`, `566231040` | `--enable-prefix-caching --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":2}}'`, `EXL3_HC_EXL3=down` | 14,590 MiB | 67-68 tok/s |
-| `64k` | `--kv-cache-dtype octave_k3v4 --max-model-len 65536 --kv-cache-memory-bytes 503316480` | | 14,431 MiB | 72 tok/s |
+| `256k-host` (default) | `octave_k3v4`, `262144`, `566231040` | `--enable-prefix-caching --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":2}}'`, `EXL3_HC_EXL3=down` | 14,590 MiB | **83 tok/s** |
+| `64k` | `--kv-cache-dtype octave_k3v4 --max-model-len 65536 --kv-cache-memory-bytes 503316480` | | 14,431 MiB | **91 tok/s** |
 | `128k` | `octave_k3v4`, `131072`, `943718400` | | 14,921 MiB | 71-73 tok/s |
 | `160k` | `octave_k3v4`, `163840`, `1205862400` | `EXL3_HC_EXL3=down` | 14,928 MiB | 70-71 tok/s |
-| `mtp1-64k` | `octave_k3v4`, `65536`, `629145600` | `--speculative-config '{"method":"mtp","num_speculative_tokens":1}'`, no capture override, `EXL3_HC_EXL3=down` | 14,815 MiB | 80-85 tok/s |
+| `mtp1-64k` | `octave_k3v4`, `65536`, `629145600` | `--speculative-config '{"method":"mtp","num_speculative_tokens":1}'`, no capture override, `EXL3_HC_EXL3=down` | 14,815 MiB | **91 tok/s** |
 | `vision-32k` | `octave_k3v4`, `32768`, `314572800` | no `--language-model-only`, `EXL3_TEXT_ONLY=0`, `EXL3_HC_EXL3=down` | 14,810 MiB | ~70 tok/s (server) |
 | `fp8-48k` | `fp8`, `49152`, `704643072` | | 14,545 MiB | 79-80 tok/s |
 
@@ -106,8 +108,8 @@ Qwen4 switches (defaults in parentheses):
 - `EXL3_MOE_HOST_SORT` (1): that path sorts and counts expert assignments with numpy on the host (saves ~65 MiB of
   GPU code objects; the path already synced once);
 - `EXL3_ROWWISE_MAX` (4): linear layers on 2..N rows that the multi-row GEMV cannot take (it is `mul1`-only) run the
-  single-row GEMV per row instead of reconstructing the fp16 weight; this is what makes MTP pay off on `mcg`
-  checkpoints;
+  single-row GEMV per row instead of reconstructing the fp16 weight; this made MTP pay off on `mcg` checkpoints
+  before the decode fusions (now MTP and plain decode are about equal);
 - `EXL3_HC_EXL3` (0): `down` keeps the hyper-connection `input_mix_weight_down` as EXL3 (~300 MiB lower peak, ~3%
   slower decode); `all` also keeps `input_mix_weight_up` (~9% slower decode); 0 dequantizes both to fp16;
 - `EXL3_QSA_LOGITS_BUFFER` (1): eager QSA indexer prefill writes its fp32 logits into one persistent buffer
@@ -120,7 +122,14 @@ Qwen4 switches (defaults in parentheses):
 - `EXL3_WARMUP_LOGPROBS` (0): vLLM's sampler warmup without logprobs, so `torch.topk`'s code objects (26 MiB) only
   load if a request asks for logprobs; 1 restores vLLM's warmup;
 - `EXL3_TRIM_CACHED_MB` (0, off): release allocator-cached memory above this many MiB after a step. Off by default
-  because after each `empty_cache` later prefill steps leave ~4 MiB more VRAM outside torch (docs/QWEN4.md).
+  because after each `empty_cache` later prefill steps leave ~4 MiB more VRAM outside torch (docs/QWEN4.md);
+- decode fusions, all on by default (`=0` restores vLLM's path; measurements in docs/QWEN4.md, "Decode fusions"):
+  `EXL3_MOE_DECODE` (Qwen4 MoE layer at up to 8 tokens: routing + routed experts + gated shared-expert add in 4
+  kernels besides the GEMVs; `EXL3_MOE_FUSED_COMBINE` covers the combine kernel of the plain MoE path too),
+  `EXL3_GEMMA_NORM` (GemmaRMSNorm without residual as one Triton kernel), `EXL3_FUSED_QK_NORM` (vLLM's fused q/k
+  norm + RoPE + gate kernel, which vLLM enables only on CUDA), `EXL3_HC_DECODE` (hyper-connection SiLU + up GEMM +
+  gate-mix in one kernel at up to `EXL3_HC_DECODE_MAX_TOKENS`=8 tokens; `EXL3_HC_FUSE_DOWN=1` also fuses the
+  combine + norm + dense down GEMV, slower so off).
 
 The kernel extension must include `patches/exl3-fork/0004-block-reduce-broadcast-lane0.patch`: without it the
 gated shared-expert merge is wrong on AMD and MoE outputs are 20-40% off (see `docs/QWEN4.md`, finding 1).

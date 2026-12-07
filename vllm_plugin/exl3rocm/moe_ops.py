@@ -49,6 +49,9 @@ import exllamav3_ext as ext
 # EXL3_MOE_HOST_SORT=0: sort the prefill expert assignments on the GPU (torch.argsort, the old path)
 _HOST_SORT = os.environ.get("EXL3_MOE_HOST_SORT", "1") != "0"
 
+# EXL3_MOE_FUSED_COMBINE=0: the old small-M epilogue (index copy + add, fp32 bmm for the weighted sum, copies)
+_FUSED_COMBINE = os.environ.get("EXL3_MOE_FUSED_COMBINE", "1") != "0"
+
 # multi-matrix GEMV slot limit (exl3_mgemv_try_launch: bszm <= 128); beyond it
 # exl3_mgemm would fall back to the cooperative kernel, which we never want here
 MGEMV_MAX_SLOTS = 128
@@ -89,6 +92,98 @@ class _SmallWorkspace:
 
 
 _workspaces: dict = {}
+
+_tk = None
+
+
+def _triton_kernels():
+    """Small-M epilogue kernels (Triton, built on first use)."""
+    global _tk
+    if _tk is None:
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def moe_combine(d_ptr, w_ptr, o_ptr, H, o_stride, K: tl.constexpr, BLOCK: tl.constexpr):
+            # o[t, h] = fp16(sum_j w[t, j] * d[t*K + j, h]), fp32 accumulation (the old fp32 bmm + copy)
+            t = tl.program_id(0)
+            offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+            m = offs < H
+            acc = tl.zeros([BLOCK], dtype=tl.float32)
+            for j in tl.static_range(K):
+                wj = tl.load(w_ptr + t * K + j).to(tl.float32)
+                acc += wj * tl.load(d_ptr + (t * K + j) * H + offs, mask=m, other=0.0)
+            tl.store(o_ptr + t * o_stride + offs, acc.to(tl.float16), mask=m)
+
+        @triton.jit
+        def moe_slot_index(ids_ptr, idx_ptr, S, E, BLOCK: tl.constexpr, DOUBLE: tl.constexpr):
+            # idx[0, :S] = ids; with DOUBLE also idx[0, S:2S] = ids + E (the up half of the gate/up table)
+            offs = tl.arange(0, BLOCK)
+            m = offs < S
+            v = tl.load(ids_ptr + offs, mask=m, other=0).to(tl.int64)
+            tl.store(idx_ptr + offs, v, mask=m)
+            if DOUBLE:
+                tl.store(idx_ptr + S + offs, v + E, mask=m)
+
+        @triton.jit
+        def moe_route(logit_ptr, w_ptr, idx_ptr, S, E: tl.constexpr, TOPK: tl.constexpr, DOUBLE: tl.constexpr):
+            # one token: softmax over E fp16 logits (fp32), top-k (ties -> lower index), renormalized weights;
+            # writes w[t, :] (fp32) and the gate/up slot indices idx[t*k + j] (and idx[S + t*k + j] = id + E)
+            t = tl.program_id(0)
+            ar = tl.arange(0, E)
+            lg = tl.load(logit_ptr + t * E + ar).to(tl.float32)
+            p = tl.exp(lg - tl.max(lg, 0))
+            p = p / tl.sum(p, 0)
+            # NaN logits (CUDA graph capture runs on uninitialised inputs) must still give in-range expert ids:
+            # with a NaN, `p == v` below matches nothing and the id would be E, a pointer past the expert tables
+            p = tl.where(p == p, p, 0.0)
+            sel = tl.zeros([TOPK], dtype=tl.float32)
+            kar = tl.arange(0, TOPK)
+            ids = tl.zeros([TOPK], dtype=tl.int64)
+            for j in tl.static_range(TOPK):
+                v = tl.max(p, 0)
+                i = tl.minimum(tl.min(tl.where(p == v, ar, E), 0), E - 1)
+                sel = tl.where(kar == j, v, sel)
+                ids = tl.where(kar == j, i.to(tl.int64), ids)
+                p = tl.where(ar == i, -1.0, p)
+            sel = sel / tl.sum(sel, 0)
+            tl.store(w_ptr + t * TOPK + kar, sel)
+            tl.store(idx_ptr + t * TOPK + kar, ids)
+            if DOUBLE:
+                tl.store(idx_ptr + S + t * TOPK + kar, ids + E)
+
+        @triton.jit
+        def moe_combine_shared(d_ptr, w_ptr, o_ptr, sh_ptr, x_ptr, g_ptr, H, o_stride, sh_stride, x_stride,
+                               K: tl.constexpr, BLOCK: tl.constexpr, HP: tl.constexpr):
+            # o[t, h] = fp16(sum_j w[t, j] * d[t*K + j, h] + sigmoid(x[t] . g) * shared[t, h])
+            t = tl.program_id(0)
+            hs = tl.arange(0, HP)
+            xv = tl.load(x_ptr + t * x_stride + hs, mask=hs < H, other=0.0).to(tl.float32)
+            gv = tl.load(g_ptr + hs, mask=hs < H, other=0.0).to(tl.float32)
+            gate = 1.0 / (1.0 + tl.exp(-tl.sum(xv * gv, 0)))
+            offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+            m = offs < H
+            acc = gate * tl.load(sh_ptr + t * sh_stride + offs, mask=m, other=0.0).to(tl.float32)
+            for j in tl.static_range(K):
+                wj = tl.load(w_ptr + t * K + j).to(tl.float32)
+                acc += wj * tl.load(d_ptr + (t * K + j) * H + offs, mask=m, other=0.0)
+            tl.store(o_ptr + t * o_stride + offs, acc.to(tl.float16), mask=m)
+
+        _tk = (moe_combine, moe_slot_index, moe_route, moe_combine_shared)
+    return _tk
+
+
+def triton_cdiv(a, b):
+    return (a + b - 1) // b
+
+
+def _slot_index(ids_flat, idx, S, E, double):
+    if _FUSED_COMBINE:
+        _triton_kernels()[1][(1,)](ids_flat, idx, S, E, BLOCK=max(16, 1 << (S - 1).bit_length()), DOUBLE=double)
+        return
+    idx[:, :S].copy_(ids_flat)
+    if double:
+        torch.add(ids_flat, E, out=idx[:, S:2 * S])
 
 
 class Exl3Experts:
@@ -230,20 +325,45 @@ class Exl3Experts:
     __call__ = forward
 
     # ------------------------------------------------------------------------------------
-    def _chunk_small(self, x, ids, w, out):
+    def decode_ready(self, T: int) -> bool:
+        """forward_decode handles T tokens: one small-M chunk with gate and up in one launch."""
+        return 1 <= T <= self.chunk_tokens and self.gu_fusable and 2 * T * self.top_k <= MGEMV_MAX_SLOTS \
+            and (self.E & (self.E - 1)) == 0 and (self.top_k & (self.top_k - 1)) == 0
+
+    def forward_decode(self, x, router_logits, shared, shared_gate_w, out=None):
+        """Whole MoE layer output for a few tokens (decode): routing from the router's logits (softmax, top-k,
+        renormalized), the routed experts, and the shared expert's output `shared` [T, H] scaled by
+        sigmoid(x . shared_gate_w) and added, in 5 kernels besides the two GEMVs: route, gate/up GEMV,
+        silu_mul, down GEMV, combine. Check decode_ready(T) first."""
+        T, H, k = x.shape[0], self.H, self.top_k
+        if out is None:
+            out = torch.empty((T, H), dtype=torch.float16, device=x.device)
+        if x.dtype != torch.float16:
+            x = x.to(torch.float16)
+        x = x.contiguous()
+        S = T * k
+        ws = self.ws
+        w = ws.w[:T].view(T, k)
+        lg = router_logits if router_logits.is_contiguous() else router_logits.contiguous()
+        tk = _triton_kernels()
+        tk[2][(T,)](lg, w, ws.idx, S, E=self.E, TOPK=k, DOUBLE=True)
+        self._chunk_small(x, None, w, out, routed=True, shared=(shared, x, shared_gate_w))
+        return out
+
+    def _chunk_small(self, x, ids, w, out, routed=False, shared=None):
         ws, k, E, H, I = self.ws, self.top_k, self.E, self.H, self.I
         T = x.shape[0]
         S = T * k
         mcg_g, mul1_g = self.cb_gate
         mcg_u, mul1_u = self.cb_up
         mcg_d, mul1_d = self.cb_down
-        ids_flat = ids.reshape(1, S)
+        ids_flat = None if routed else ids.reshape(1, S)
         idx = ws.idx
 
         if self.gu_fusable and 2 * S <= MGEMV_MAX_SLOTS:
             # gate + up in one multi-matrix GEMV: slots [0, S) gate, [S, 2S) up
-            idx[:, :S].copy_(ids_flat)
-            torch.add(ids_flat, E, out=idx[:, S:2 * S])
+            if not routed:
+                _slot_index(ids_flat, idx, S, E, True)
             if T == 1:
                 A = x.view(1, 1, H)                    # bszm_in == 1: every slot reads row 0
                 A_had = ws.xs_had[:2 * S]
@@ -255,7 +375,7 @@ class Exl3Experts:
                            idx[:, :2 * S], None, self.K_gate, -1, mcg_g, mul1_g, -1, -1, 0)
             g, u = gu[:S], gu[S:2 * S]
         else:
-            idx[:, :S].copy_(ids_flat)
+            _slot_index(ids_flat, idx, S, E, False)
             if T == 1:
                 A = x.view(1, 1, H)
             else:
@@ -276,6 +396,18 @@ class Exl3Experts:
         ext.exl3_mgemm(act, pd[0], d, pd[1], ws.act_had[:S], pd[2], idx[:, :S], None,
                        self.K_down, -1, mcg_d, mul1_d, -1, -1, 0)
         # weighted sum over the k slots of each token, fp32
+        if shared is not None:
+            sh, xs, g = shared
+            BLOCK = 256
+            _triton_kernels()[3][(T, triton_cdiv(H, BLOCK))](
+                d, w, out, sh, xs, g, H, out.stride(0), sh.stride(0), xs.stride(0),
+                K=k, BLOCK=BLOCK, HP=1 << (H - 1).bit_length())
+            return
+        if _FUSED_COMBINE and out.stride(-1) == 1:
+            BLOCK = 256
+            _triton_kernels()[0][(T, triton_cdiv(H, BLOCK))](d, w.contiguous(), out, H, out.stride(0),
+                                                             K=k, BLOCK=BLOCK)
+            return
         wv = ws.w[:T]
         wv.view(T, k).copy_(w)
         o = ws.o[:T]

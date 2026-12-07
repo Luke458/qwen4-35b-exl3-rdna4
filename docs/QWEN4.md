@@ -400,6 +400,9 @@ except MTP; memory-round plugin defaults). "Peak" is the server's own VRAM (card
 | `vision-128k` (CPU tower) | Octave, 900 MiB | 131,072 | 145,840 | `0` | **14,990 MiB** (126k prompt, after 1 MP images) | 910 MiB | | |
 | `fp8-48k` | fp8, 672 MiB | 49,152 | 50,846 | `0` | **14,545 MiB** (48.8k) | 1,355 MiB | 79-80 tok/s | 1,514 tok/s at 48.8k |
 
+Decode speeds in this table predate the [decode fusions](#decode-fusions) (2026-12-08), which made decode
+20-26% faster where measured (`64k` 91 tok/s, `256k-host` 83, `mtp1-64k` 91, `mtp1-128k-host` 81).
+
 `vision-32k` was measured through the OpenAI server (`srv_oc_vis32k_hc`): the image request named all three
 shapes and colors, and chat and tool calls worked. The 3.5k-token prefill runs at about 1.6k tok/s in every Octave
 profile (1,330-1,350 with fp8).
@@ -610,6 +613,58 @@ least 0.55 GiB (about 15.3 GiB peak with margin), too little desktop room for a 
 
 Limits: one or two requests at a time; MTP with prefix caching only to 128k; HiSparse itself is marked
 experimental upstream.
+
+## Decode fusions
+
+Decode was limited by the number of kernels, not by memory bandwidth. A token reads ~2.1 GiB of weights, so the
+9070 XT's 640 GB/s would allow ~290 tok/s, and the dense EXL3 GEMVs alone already run at 490-610 GB/s. But a
+graph-mode step ran 2,253 kernels, and on this card a graph node costs at least 2.37 µs even when it does almost
+nothing (`bench_graph_nodes.py`): ~5 ms of a 14 ms step. Four plugin modules cut the count to 1,663 kernels per
+token (traces `prof_graph_32k.json` / `prof_graph2_32k.json`, summarised by `trace_kernels.py`):
+
+| module | what it replaces | kernels per token |
+|---|---|---:|
+| `moe_decode.py` (`EXL3_MOE_DECODE`) | MoE layer at up to 8 tokens: vLLM's router (fp32 softmax + top-k), slot indexing, the fp32 bmm combine and the shared-expert gate become one routing kernel (softmax, top-k, renormalise, slot ids) and one combine kernel that also adds `sigmoid(x·g)·shared` | -10 per layer |
+| `gemma_norm.py` (`EXL3_GEMMA_NORM`) | GemmaRMSNorm without residual: vLLM's C++ RMSNorm takes no fp32 weight, so the IR op ran its PyTorch fallback, ~10 kernels per call | -9 per call |
+| `qsa_fused.py` (`EXL3_FUSED_QK_NORM`) | the attention layers' q/k split + norm + partial RoPE + gate copy; vLLM has a Triton kernel for it but enables it only on CUDA | ~-20 per attention layer |
+| `hc_decode.py` (`EXL3_HC_DECODE`) | hyper-connection mixing at up to 8 tokens: SiLU, the up GEMM [256 -> 8192] and the gate-mix in one kernel | -2 per call, 80 calls |
+
+All four are on by default and each has a `=0` switch. Measurements (2026-12-08; offline: `offline_qwen4.py
+--bench-decode 512`, median of 3 greedy 512-token decodes, `64k` flags; server: `bench_client.py` median):
+
+| setup | decode before | after |
+|---|---:|---:|
+| offline, 64k, MoE + norm + q/k + HC | 73.6 tok/s | **90.7 tok/s** |
+| server `64k` | 72 tok/s | **90.9 tok/s** |
+| server `256k-host` | 69.1 tok/s | **83.1 tok/s** |
+| server `mtp1-64k` (acceptance length 1.70-1.72) | 80-85 tok/s | **90.8 tok/s** |
+| server `mtp1-128k-host` (acceptance length 1.69-1.81) | 78-87 tok/s | **81.4 tok/s** |
+| server `2x64k-host`, two 300-token requests at once (incl. prefill) | 80.2 tok/s combined | **90.9 tok/s** combined |
+
+Steps per module, offline at 64k: MoE 73.6 -> 79.6; then q/k kernel 82.4 -> 87.0 and norm 82.4 -> 89.1, both
+90.7; HC up-mix 88.2 -> 90.9. MTP no longer pays: it verifies two tokens per step by running each weight GEMV
+once per row, so a step costs nearly two plain steps, and the fusions only shortened the plain step.
+
+Quality: KL against fp16 KV over the 36 probes is 0.01550 with all four (top-1 97.11%), against 0.01593 (97.04%)
+before; the kernels keep the original fp16 rounding points, and the fused q/k kernel differs from the eager
+chain by at most one fp16 ulp. The server's own VRAM at the smoke-test peak went down 85-220 MiB (the PyTorch
+norm fallback's fp32 temporaries are gone); the profile peaks above, measured near the context limit, were not
+re-measured.
+
+Two things did not pay and are off: a kernel fusing the HC combine, norm and dense down GEMV
+(`EXL3_HC_FUSE_DOWN=1`, 3 tok/s slower: each program recomputes the 8192-wide norm), and splitting the mcg
+codebook hash's 32-bit multiply into 16-bit halves to avoid the quarter-rate `v_mul_lo_u32` (bitwise equal,
+2 tok/s slower).
+
+One bug on the way: CUDA graph capture runs the model on uninitialised inputs, and NaN router logits made the
+routing kernel's top-k return expert id E, a pointer past the expert tables. That faulted during capture only
+with MTP and HiSparse together, where the capture inputs happened to hold NaN. The kernel now treats NaN as 0 and
+clamps ids (`test_moe_decode.py` covers NaN and inf rows).
+
+What is left (1,663 kernels, 9.85 ms of kernel time in a ~11 ms step): the EXL3 GEMVs still run their input
+Hadamard transform (and the expert GEMVs their output one) as separate kernels, 422 per token. Folding them
+into the GEMV kernels needs changes to the exllamav3 fork's kernels. After that come the 149 small fp16 GEMMs
+(HC down projections and routers) and the HC combine-norm.
 
 ## Open issues
 

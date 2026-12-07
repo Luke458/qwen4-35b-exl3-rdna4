@@ -8,7 +8,8 @@ tool calls and images, and **the model's full 256k-token context on a 16 GB card
 - **Long context:** vLLM's Octave KV cache (3-4 bits per value), with the attention layers' K/V kept in 2 GiB of
   pinned host RAM (vLLM's HiSparse, wired for AMD by this repo). Recall of five hidden codes is 5/5 at 250k tokens.
 - **Fast follow-up turns:** prefix caching. After a 250k-token conversation, the next turn starts in ~1.4 s.
-- **Decode:** 67-72 tok/s for one stream, 78-88 tok/s with MTP speculative decoding.
+- **Decode:** 83-91 tok/s for one stream, after fusing the decode path's small kernels (MTP speculative decoding
+  no longer adds speed on top).
 - **Vision:** images up to 1 MP at the full 256k context, with the vision tower on the GPU and its weights
   streamed from host RAM (~1 s per new image, ~10 MiB of VRAM between images).
 - **Two requests at once** in the `2x64k-host` profile.
@@ -21,13 +22,13 @@ are distributed here.
 | Qwen4-35B-A3B, 16 GB card | |
 |---|---|
 | context | up to 262,144 tokens (the model's maximum) |
-| decode, one stream | 67-72 tok/s; **78-88 tok/s** with MTP; 62-63 tok/s with a 250k-token context |
+| decode, one stream | **83-91 tok/s** (MTP about the same); 62-63 tok/s with a 250k-token context (before the decode fusions) |
 | prompt processing | 1.4-1.7k tok/s (a 250k-token prompt takes ~2.6-2.9 minutes); cached prefixes are skipped |
 | server VRAM at peak | 14,431-15,125 MiB depending on the profile, leaving 775-1,469 MiB for the desktop |
 | features | chat, reasoning (`reasoning` field), OpenAI tool calls, images (`vision-*` profiles) |
 | host | Linux, ROCm SDK; the default profile pins 2 GiB of RAM (tested with 62 GB) |
 
-Measured on 2026-12-06/07 with vLLM commit `7f302bd`. The technical write-up, including the bugs found on the
+Measured on 2026-12-06/08 with vLLM commit `7f302bd`. The technical write-up, including the bugs found on the
 way, is in [docs/QWEN4.md](docs/QWEN4.md). This is an experimental, narrowly tested setup: one card, one
 checkpoint, one request at a time.
 
@@ -92,8 +93,8 @@ apps already use more than that allowance. The test desktop used 0.55-1.9 GiB de
 **Which one:**
 - `256k-host` (default) for chat and long documents: full context, fast follow-up turns, the most desktop
   headroom of the long-context profiles.
-- `mtp1-128k-host` for faster replies (MTP, ~15-25% faster decode) if 128k is enough and your desktop uses less
-  VRAM.
+- `mtp1-128k-host`: MTP speculative decoding. Since the decode fusions it is no faster than `256k-host` (81 vs
+  83 tok/s) and has half the context.
 - `vision-256k-host` for images.
 - `2x64k-host` when a client sends requests in parallel (for example a chat UI's background title request).
 - `64k` for the most conservative setup: everything on the GPU, no pinned host RAM, no HiSparse (experimental in
@@ -104,23 +105,27 @@ K/V in host RAM, prefix caching:
 
 | profile | context | KV cache | decode | prefill (long prompt) | server peak | desktop allowance |
 |---|---:|---|---|---|---:|---:|
-| `256k-host` (default) | 262,144 | Octave, 540 MiB GPU + 2 GiB host | 67-68 tok/s; 62-63 at 250k | 1,420-1,580 tok/s at 250k; follow-ups 1.4 s | 14,590 MiB | 1,310 MiB |
+| `256k-host` (default) | 262,144 | Octave, 540 MiB GPU + 2 GiB host | **83 tok/s**; 62-63 at 250k | 1,420-1,580 tok/s at 250k; follow-ups 1.4 s | 14,590 MiB | 1,310 MiB |
 | `vision-256k-host` (GPU vision tower, streamed weights) | 262,144 | Octave, 540 MiB GPU + 2 GiB host | 62-67 tok/s | 1,436 tok/s at 250k; 1 MP image ~1 s | 14,711 MiB | 1,189 MiB |
-| `mtp1-128k-host` (MTP) | 131,072 | Octave, 440 MiB GPU + 2 GiB host | **78-87 tok/s**; 80 at 125k | 1,544-1,566 tok/s at 125k | 15,054 MiB | 846 MiB |
-| `2x64k-host` (two requests at once) | 65,536 each | Octave, 500 MiB GPU + 2 GiB host | 67 tok/s; 94 tok/s combined for two | ~1,500 tok/s at 60k | 14,960 MiB | 940 MiB |
+| `mtp1-128k-host` (MTP) | 131,072 | Octave, 440 MiB GPU + 2 GiB host | **81 tok/s**; 80 at 125k | 1,544-1,566 tok/s at 125k | 15,054 MiB | 846 MiB |
+| `2x64k-host` (two requests at once) | 65,536 each | Octave, 500 MiB GPU + 2 GiB host | 67 tok/s; 94 tok/s combined for two (two 300-token requests: **80 -> 91 tok/s** with the fusions) | ~1,500 tok/s at 60k | 14,960 MiB | 940 MiB |
 
 KV cache on the GPU, no prefix caching:
 
 | profile | context | KV cache | decode | prefill (long prompt) | server peak | desktop allowance |
 |---|---:|---|---|---|---:|---:|
-| `64k` | 65,536 | Octave, 480 MiB | 72 tok/s | 1,744 tok/s at 62k | 14,431 MiB | 1,469 MiB |
+| `64k` | 65,536 | Octave, 480 MiB | **91 tok/s** | 1,744 tok/s at 62k | 14,431 MiB | 1,469 MiB |
 | `128k` | 131,072 | Octave, 900 MiB | 71-73 tok/s | 1,740 tok/s at 125k | 14,921 MiB | 979 MiB |
 | `160k` | 163,840 | Octave, 1,150 MiB | 70-71 tok/s | 1,689 tok/s at 155k | 14,928 MiB | 972 MiB |
-| `mtp1-64k` (MTP) | 65,536 | Octave, 600 MiB | **80-85 tok/s** | 1,638 tok/s at 62k | 14,815 MiB | 1,085 MiB |
+| `mtp1-64k` (MTP) | 65,536 | Octave, 600 MiB | **91 tok/s** | 1,638 tok/s at 62k | 14,815 MiB | 1,085 MiB |
 | `vision-32k` (GPU vision tower) | 32,768 | Octave, 300 MiB | ~70 tok/s | | 14,810 MiB | 1,090 MiB |
 | `vision-64k` (CPU vision tower) | 65,536 | Octave, 480 MiB | 71-72 tok/s | 1,722 tok/s at 62k | 14,540 MiB | 1,360 MiB |
 | `vision-128k` (CPU vision tower) | 131,072 | Octave, 900 MiB | | | 14,990 MiB | 910 MiB |
 | `fp8-48k` | 49,152 | fp8, 672 MiB | 79-80 tok/s | 1,514 tok/s at 49k | 14,545 MiB | 1,355 MiB |
+
+Decode figures in bold were measured with the decode fusions (2026-12-08, `bench_client.py` median); the others
+predate them, which added 20-26% where measured ([details](docs/QWEN4.md#decode-fusions)). Prefill and peak
+figures predate them too; the fusions lowered the smoke-test peaks by 85-220 MiB.
 
 All profiles run one sequence with 1,024-token prefill chunks, breakable CUDA graphs and a 32 MiB ROCr scratch
 limit. The exact flags are in `serve-qwen4.sh`; measurements and logs are in

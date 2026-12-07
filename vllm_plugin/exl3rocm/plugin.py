@@ -1536,6 +1536,14 @@ def register():
     if os.environ.get("EXL3_DEBUG_MODULE_SYNC") == "1":
         _install_debug_module_sync()
     _install_shared_experts_same_stream()
+    from . import moe_decode
+    moe_decode.install()  # Qwen4 MoE block at decode: router, shared + routed experts in a short kernel sequence
+    from . import hc_decode
+    hc_decode.install()  # Qwen4 hyper-connection mixing at decode: SiLU + up GEMM + gate-mix in one kernel
+    from . import qsa_fused
+    qsa_fused.install()  # Qwen4 attention: vLLM's fused q/k norm + RoPE + gate kernel on ROCm too
+    from . import gemma_norm
+    gemma_norm.install()  # GemmaRMSNorm without residual: one Triton kernel instead of the native fallback
     _install_cached_memory_trim()
     _install_qwen4_ple()
     _install_qwen4_hc_exl3()

@@ -9,7 +9,7 @@
 #   ./serve-qwen4.sh 160k         160k context, text, Octave KV on the GPU (hyper-connection weights kept as EXL3)
 #   ./serve-qwen4.sh vision-256k-host  256k, vision tower on the GPU (weights streamed from host RAM), K/V in host
 #                                 RAM, prefix caching
-#   ./serve-qwen4.sh mtp1-64k     64k context, MTP speculative decoding (fastest decode, ~80-85 tok/s)
+#   ./serve-qwen4.sh mtp1-64k     64k context, MTP speculative decoding (~91 tok/s, the same as 64k since the decode fusions)
 #   ./serve-qwen4.sh mtp1-128k-host  128k context, MTP, K/V in host RAM, prefix caching (~80 tok/s at 125k)
 #   ./serve-qwen4.sh 2x64k-host   two requests at once, 64k each, K/V in host RAM, prefix caching
 #   ./serve-qwen4.sh vision-32k   32k context with the vision tower on the GPU (fast image encoding)
