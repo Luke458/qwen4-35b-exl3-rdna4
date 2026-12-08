@@ -1,0 +1,430 @@
+diff --git a/exllamav3/exllamav3_ext/bindings.cpp b/exllamav3/exllamav3_ext/bindings.cpp
+index e326b06..e8585cf 100644
+--- a/exllamav3/exllamav3_ext/bindings.cpp
++++ b/exllamav3/exllamav3_ext/bindings.cpp
+@@ -34,6 +34,9 @@
+ #include "quant/exl3_devctx.cuh"
+ #include "quant/exl3_moe.cuh"
+ #include "quant/exl3_moe_coop.cuh"
++#ifdef USE_ROCM
++#include "quant/exl3_moe_fused.cuh"
++#endif
+ 
+ #include "generator/strings.h"
+ #include "generator/sampling_basic.cuh"
+@@ -188,6 +191,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+           py::arg("mul1"), py::arg("min_index"), py::arg("max_index"), py::arg("force_num_sms"),
+           py::arg("num_tokens") = 1, py::arg("size_n_list") = py::none(), py::arg("c_ptrs") = py::none(),
+           py::arg("n_stride_list") = py::none(), py::arg("had_src_list") = py::none(), py::arg("num_had_src") = 0);
++#ifdef USE_ROCM
++    m.def("exl3_moe_shared_mgemv_supported", &exl3_moe_shared_mgemv_supported, "exl3_moe_shared_mgemv_supported");
++    m.def("exl3_moe_shared_mgemv", &exl3_moe_shared_mgemv, "exl3_moe_shared_mgemv");
++#endif
+     m.def("hgemm", &hgemm, "hgemm");
+     m.def("hgemm_batched", &hgemm_batched, "hgemm_batched");
+     m.def("hgemm_recon", &hgemm_recon, "hgemm_recon");
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_fused.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_fused.cuh
+new file mode 100644
+index 0000000..d38f08e
+--- /dev/null
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_fused.cuh
+@@ -0,0 +1,41 @@
++#pragma once
++
++#include <ATen/Tensor.h>
++
++// patch 0009 (moe-shared-fused): one-token MoE decode with the shared expert as extra slots of the routed
++// expert GEMVs (gate+up in one launch, SiLU-mul + down in another). Every slot's arithmetic is that of the
++// launch it replaces: the routed slots that of exl3_mgemm's split-K kernel with fused rotations (patch 0005),
++// the shared slots that of the grouped exl3_mgemm (gate/up) and the single-matrix exl3_gemm (down) with fused
++// rotations; the routed SiLU-mul is exllamav3's silu_mul (act_mul_kernel_h), the shared one vLLM's
++// silu_and_mul. Returns false (and launches nothing) for shapes it does not take.
++
++bool exl3_moe_shared_mgemv_supported(int k, int n, int K_r, int K_s, bool mcg, bool mul1);
++
++// act == false (gate+up): A = the token's input [k]; slot inputs are all A.
++//   C_r [S_r, n] fp16 (routed gate rows then up rows), C_s [n_s, n] fp16 (shared gate, up).
++// act == true (down): A = the routed gate+up output [2 * S_r, k] (gate row r, up row S_r + r), A_s = the shared
++//   gate+up output [2, k]; C_r [S_r, n] fp32, C_s [1, n] fp16.
++// indices: [S_r] int64 matrix index per routed slot into B_r / suh_r / svh_r (int64 device pointer tables);
++// B_s / suh_s / svh_s: [n_s] pointer tables. counters: int32, >= (n_s + S_r) * n / 128, zero at first use (each
++// launch leaves them zero again).
++bool exl3_moe_shared_mgemv
++(
++    const at::Tensor& A,
++    const at::Tensor& A_s,
++    const at::Tensor& indices,
++    const at::Tensor& B_r,
++    const at::Tensor& suh_r,
++    const at::Tensor& svh_r,
++    const at::Tensor& B_s,
++    const at::Tensor& suh_s,
++    const at::Tensor& svh_s,
++    at::Tensor& C_r,
++    at::Tensor& C_s,
++    at::Tensor& counters,
++    int K_r,
++    int K_s,
++    bool mcg,
++    bool mul1,
++    bool act,
++    double act_limit
++);
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_moe_fused_rdna.hip b/exllamav3/exllamav3_ext/rocm/quant/exl3_moe_fused_rdna.hip
+new file mode 100644
+index 0000000..b2b96b4
+--- /dev/null
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_moe_fused_rdna.hip
+@@ -0,0 +1,352 @@
++// =============================================================================
++// patch 0009: one-token MoE decode, shared expert as extra slots of the routed expert GEMVs
++// =============================================================================
++//
++// A Qwen-style MoE layer at decode ran 8 kernels: shared gate+up, shared SiLU-mul, shared down, routing,
++// routed gate+up, routed SiLU-mul, routed down, combine. This file replaces the five GEMV / SiLU-mul kernels
++// with two launches:
++//   gate+up: grid (n / 16, n_s + S_r); the n_s shared slots (gate, up) first, then the S_r routed slots
++//   down:    grid (n / 16, 1 + S_r); each block computes its slot's SiLU-mul while loading the input rotation
++// Blocks are split-K (4 waves) over one 16-column tile of one slot, with both Hadamard rotations fused, as in
++// exl3_mgemm's split-K kernel (patch 0005) and the single-matrix exl3_gemm.
++//
++// Bit-exactness contract: every slot's output is bitwise that of the launch it replaces, because each slot
++// uses the same pieces those launches use:
++//   - the same exl3_had_in_batched input rotation into LDS (with the slot's own suh);
++//   - the same exl3_gemv_dot_tile_splitk<bits, cb, 4, true> (split-K wave count 4: every MoE shape here has
++//     k <= 2048, i.e. <= 128 k-tiles, where exl3_gemv_splitk_warps always picks 4);
++//   - the same store (__float2half or fp32) and the same 1-warp output rotation of each 128-column group by
++//     the block that completes it (completion counters);
++//   - routed SiLU-mul: exllamav3's act_mul_kernel_h<ACT_SILU> arithmetic (half2 _silu, optional clamp,
++//     __hmul2); shared SiLU-mul: vLLM's silu_and_mul (packed path: float silu rounded to half, times up in
++//     float, rounded to half).
++// Each slot's bits and output type are its own, so a 6-bit fp16 shared expert and 2/3-bit routed experts with
++// fp32 down outputs share one launch.
++
++#include <cuda_fp16.h>
++#include <c10/cuda/CUDAGuard.h>
++#include <ATen/cuda/CUDAContext.h>
++#include "../../util.h"
++#include "../../util.cuh"
++#include "exl3_gemv_kernel_rdna.hip.h"
++#include "../../quant/exl3_moe_fused.cuh"
++
++bool exl3_gemv_lds_core();
++
++#define EXL3_MOE_SH_WARPS 4
++
++// exllamav3's activation_kernels.cuh _silu(half2), verbatim
++__device__ __forceinline__ half2 exl3_moe_silu_h2(half2 x)
++{
++    half2 one = __float2half2_rn(1.0f);
++    half2 neg_x = __hneg2(x);
++    half2 e = h2exp(neg_x);
++    half2 sum = __hadd2(one, e);
++    half2 r = h2rcp(sum);
++    half2 result = __hmul2(x, r);
++    return result;
++}
++
++// act_mul_kernel_h<ACT_SILU> for one half2
++__device__ __forceinline__ half2 exl3_moe_act_routed(half2 x2, half2 y2, const float act_limit)
++{
++    x2 = exl3_moe_silu_h2(x2);
++    if (act_limit != 0.0f)
++    {
++        y2 = __hmax2(y2, __float2half2_rn(-act_limit));
++        y2 = __hmin2(y2, __float2half2_rn(act_limit));
++        x2 = __hmin2(x2, __float2half2_rn(act_limit));
++    }
++    return __hmul2(x2, y2);
++}
++
++// vLLM silu_and_mul, packed path (act_first, no clamp, alpha 1, beta 0) for one half2
++__device__ __forceinline__ half2 exl3_moe_act_shared(half2 g2, half2 u2)
++{
++    const float alpha = 1.0f;
++    const float beta = 0.0f;
++    float2 g = __half22float2(g2);
++    float2 u = __half22float2(u2);
++    g.x = g.x / (1.0f + expf(-g.x * alpha));
++    g.y = g.y / (1.0f + expf(-g.y * alpha));
++    float2 a = __half22float2(__float22half2_rn(g));
++    a.x *= u.x + beta;
++    a.y *= u.y + beta;
++    return __float22half2_rn(a);
++}
++
++// exl3_had_in_batched with the input formed on load: in[i] = act(g[i], u[i])
++template <bool SHARED_ACT, int BATCH = 4>
++__device__ __forceinline__ void exl3_moe_had_in_act(const half* __restrict__ g, const half* __restrict__ u,
++                                                    half* __restrict__ out, const half* __restrict__ suh,
++                                                    const int chunks, const int period, const int first,
++                                                    const int stride, const int lane, const float act_limit)
++{
++    for (int c0 = first; c0 < chunks; c0 += stride * BATCH)
++    {
++        half4 vg[BATCH], vu[BATCH], sc[BATCH];
++        #pragma unroll
++        for (int b = 0; b < BATCH; ++b)
++        {
++            const int c = c0 + b * stride;
++            if (c < chunks)
++            {
++                vg[b] = ((const half4*) (g + c * 128))[lane];
++                vu[b] = ((const half4*) (u + c * 128))[lane];
++                sc[b] = ((const half4*) (suh + (c * 128) % period))[lane];
++            }
++        }
++        #pragma unroll
++        for (int b = 0; b < BATCH; ++b)
++        {
++            const int c = c0 + b * stride;
++            if (c < chunks)
++            {
++                half4 v;
++                if constexpr (SHARED_ACT)
++                {
++                    v.x = exl3_moe_act_shared(vg[b].x, vu[b].x);
++                    v.y = exl3_moe_act_shared(vg[b].y, vu[b].y);
++                }
++                else
++                {
++                    v.x = exl3_moe_act_routed(vg[b].x, vu[b].x, act_limit);
++                    v.y = exl3_moe_act_routed(vg[b].y, vu[b].y, act_limit);
++                }
++                exl3_had_r_128_vals(v, sc[b], out + c * 128, lane, 0.088388347648f);
++            }
++        }
++    }
++}
++
++struct Exl3MoeSharedArgs
++{
++    const half* A;              // gate+up: input [k]; down: routed gate+up output [2 * S_r, k]
++    const half* A_s;            // down: shared gate+up output [2, k]
++    const int64_t* indices;     // [S_r]
++    const uintptr_t* B_r;
++    const uintptr_t* suh_r;
++    const uintptr_t* svh_r;
++    const uintptr_t* B_s;
++    const uintptr_t* suh_s;
++    const uintptr_t* svh_s;
++    void* C_r;                  // [S_r, n], fp32 if C32_R else fp16
++    half* C_s;                  // [n_s, n] fp16
++    int* counters;
++    int size_k;
++    int size_n;
++    int n_s;
++    int S_r;
++    float act_limit;
++};
++
++template <int bits_r, int bits_s, bool ACT>
++__global__
++__launch_bounds__(EXL3_MOE_SH_WARPS * 32)
++__attribute__((amdgpu_flat_work_group_size(EXL3_MOE_SH_WARPS * 32, EXL3_MOE_SH_WARPS * 32)))
++void exl3_moe_shared_mgemv_kernel(const Exl3MoeSharedArgs p, const bool lds_core)
++{
++    constexpr int WARPS = EXL3_MOE_SH_WARPS;
++    constexpr int cb = 1;           // mcg
++    constexpr bool C32_R = ACT;     // gate+up: fp16 out; down: fp32 out (exl3_mgemm's routed down)
++    const int warp_id = __builtin_amdgcn_readfirstlane(threadIdx.x / 32);
++    const int lane = threadIdx.x % 32;
++    const int j = blockIdx.y;
++    const int tile_n = blockIdx.x;
++    const int n_tiles = p.size_n / 16;
++    const bool shared = j < p.n_s;
++    const int r = j - p.n_s;
++    const int mat = shared ? j : (int) p.indices[r];
++
++    const uint16_t* B = (const uint16_t*) (shared ? p.B_s[mat] : p.B_r[mat]);
++    const half* suh = (const half*) (shared ? p.suh_s[mat] : p.suh_r[mat]);
++    const half* svh = (const half*) (shared ? p.svh_s[mat] : p.svh_r[mat]);
++
++    // LDS: [b staging, only with lds_core][sh_red: WARPS * 16 floats][sh_a: size_k halves]
++    extern __shared__ char shared_mem[];
++    constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
++    half* sh_b_dq = (half*) shared_mem;
++    uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS * 16 * SH_STRIDE);
++    float* sh_red = lds_core ? (float*) (sh_b_quant + WARPS * EXL3_GEMV_SH_QUANT_U16) : (float*) shared_mem;
++    half* sh_a = (half*) (sh_red + WARPS * 16);
++    half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
++    uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
++
++    const int chunks = p.size_k / 128;
++    if constexpr (ACT)
++    {
++        if (shared)
++            exl3_moe_had_in_act<true>(p.A_s, p.A_s + p.size_k, sh_a, suh, chunks, p.size_k, warp_id, WARPS, lane,
++                                      p.act_limit);
++        else
++            exl3_moe_had_in_act<false>(p.A + (int64_t) r * p.size_k, p.A + (int64_t) (p.S_r + r) * p.size_k,
++                                       sh_a, suh, chunks, p.size_k, warp_id, WARPS, lane, p.act_limit);
++    }
++    else
++        exl3_had_in_batched(p.A, sh_a, suh, chunks, p.size_k, warp_id, WARPS, lane);
++    __syncthreads();
++
++    float accum;
++    if (shared)
++        accum = exl3_gemv_dot_tile_splitk<bits_s, cb, WARPS, true>
++            (sh_a, B, p.size_k, n_tiles, tile_n, warp_id, lane, my_sh_b, my_sh_b_quant, sh_red, lds_core);
++    else
++        accum = exl3_gemv_dot_tile_splitk<bits_r, cb, WARPS, true>
++            (sh_a, B, p.size_k, n_tiles, tile_n, warp_id, lane, my_sh_b, my_sh_b_quant, sh_red, lds_core);
++
++    // output row and type of this slot
++    const bool out32 = !shared && C32_R;
++    void* C = shared ? (void*) (p.C_s + (int64_t) j * p.size_n)
++                     : (C32_R ? (void*) ((float*) p.C_r + (int64_t) r * p.size_n)
++                              : (void*) ((half*) p.C_r + (int64_t) r * p.size_n));
++    if (warp_id == 0 && lane < 16)
++    {
++        const int out_idx = tile_n * 16 + lane;
++        if (out32) ((float*) C)[out_idx] = accum;
++        else ((half*) C)[out_idx] = __float2half(accum);
++    }
++
++    // output rotation by the block completing each 128-column group (as exl3_mgemv_dot_kernel_splitk)
++    __syncthreads();
++    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
++    __shared__ int sh_last;
++    int* ctr = p.counters + j * (p.size_n / 128) + (tile_n >> 3);
++    if (threadIdx.x == 0)
++        sh_last = (atomicAdd(ctr, 1) == 7) ? 1 : 0;
++    __syncthreads();
++    if (sh_last)
++    {
++        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
++        if (threadIdx.x < 32)
++        {
++            const int seg = tile_n >> 3;
++            // minus blockIdx.y * 128: the helpers index the scale by blockIdx.y
++            const half* svh_y = svh - (int64_t) blockIdx.y * 128;
++            if (out32)
++                had_ff_r_128_inner<false, true>
++                (((const float*) C) + seg * 128, ((float*) C) + seg * 128, svh_y + seg * 128, 0.088388347648f);
++            else
++                had_hf_r_128_inner<false, true>
++                (((const half*) C) + seg * 128, ((half*) C) + seg * 128, svh_y + seg * 128, 0.088388347648f);
++        }
++        if (threadIdx.x == 0)
++            *ctr = 0;   // self-reset for the next launch / graph replay
++    }
++}
++
++// (bits_r, bits_s) pairs instantiated: the Qwen4-35B-A3B EXL3 checkpoints' experts (2-4 bit) with 6-7 bit
++// shared experts, mcg codebook. Anything else declines.
++#define EXL3_MOE_SH_PAIRS(X) \
++    X(2, 6) X(2, 7) \
++    X(3, 6) X(3, 7) \
++    X(4, 6) X(4, 7)
++
++static bool exl3_moe_sh_pair_ok(int K_r, int K_s)
++{
++    #define X(a, b) if (K_r == a && K_s == b) return true;
++    EXL3_MOE_SH_PAIRS(X)
++    #undef X
++    return false;
++}
++
++bool exl3_moe_shared_mgemv_supported(int k, int n, int K_r, int K_s, bool mcg, bool mul1)
++{
++    static const bool on = []() {
++        const char* env = std::getenv("EXL3_MOE_SHARED_FUSED");
++        return !(env && env[0] == '0');
++    }();
++    if (!on) return false;
++    if (!mcg || mul1) return false;           // mcg only (the checkpoints this serves)
++    if (k % 128 || n % 128 || k > 2048) return false;   // k <= 2048: split-K wave count 4 (see the header)
++    return exl3_moe_sh_pair_ok(K_r, K_s);
++}
++
++bool exl3_moe_shared_mgemv
++(
++    const at::Tensor& A,
++    const at::Tensor& A_s,
++    const at::Tensor& indices,
++    const at::Tensor& B_r,
++    const at::Tensor& suh_r,
++    const at::Tensor& svh_r,
++    const at::Tensor& B_s,
++    const at::Tensor& suh_s,
++    const at::Tensor& svh_s,
++    at::Tensor& C_r,
++    at::Tensor& C_s,
++    at::Tensor& counters,
++    int K_r,
++    int K_s,
++    bool mcg,
++    bool mul1,
++    bool act,
++    double act_limit
++)
++{
++    const at::cuda::OptionalCUDAGuard device_guard(A.device());
++    const int size_k = A.size(-1);
++    const int size_n = C_r.size(-1);
++    if (!exl3_moe_shared_mgemv_supported(size_k, size_n, K_r, K_s, mcg, mul1)) return false;
++    const int S_r = indices.numel();
++    const int n_s = B_s.numel();
++    TORCH_CHECK(A.dtype() == at::kHalf && A.is_contiguous(), "exl3_moe_shared_mgemv: A must be contiguous fp16");
++    TORCH_CHECK(indices.dtype() == at::kLong && indices.is_contiguous(), "exl3_moe_shared_mgemv: indices int64");
++    TORCH_CHECK(B_r.dtype() == at::kLong && suh_r.dtype() == at::kLong && svh_r.dtype() == at::kLong &&
++                B_s.dtype() == at::kLong && suh_s.dtype() == at::kLong && svh_s.dtype() == at::kLong,
++                "exl3_moe_shared_mgemv: pointer tables must be int64");
++    TORCH_CHECK(suh_s.numel() == n_s && svh_s.numel() == n_s, "exl3_moe_shared_mgemv: shared tables differ in size");
++    TORCH_CHECK(C_r.is_contiguous() && C_s.is_contiguous() && C_s.dtype() == at::kHalf,
++                "exl3_moe_shared_mgemv: outputs must be contiguous, C_s fp16");
++    TORCH_CHECK(C_r.numel() >= (int64_t) S_r * size_n && C_s.numel() >= (int64_t) n_s * size_n,
++                "exl3_moe_shared_mgemv: output too small");
++    TORCH_CHECK(counters.dtype() == at::kInt && counters.numel() >= (int64_t) (n_s + S_r) * (size_n / 128),
++                "exl3_moe_shared_mgemv: counters too small");
++    TORCH_CHECK(C_r.dtype() == (act ? at::kFloat : at::kHalf),
++                "exl3_moe_shared_mgemv: C_r must be fp16 (gate+up) or fp32 (down)");
++    if (act)
++    {
++        TORCH_CHECK(n_s == 1, "exl3_moe_shared_mgemv: down takes one shared slot");
++        TORCH_CHECK(A.numel() >= (int64_t) 2 * S_r * size_k, "exl3_moe_shared_mgemv: down input too small");
++        TORCH_CHECK(A_s.dtype() == at::kHalf && A_s.is_contiguous() && A_s.numel() >= 2 * size_k,
++                    "exl3_moe_shared_mgemv: shared down input must be contiguous fp16 [2, k]");
++    }
++    if (S_r < 1 || n_s < 1 || n_s + S_r > 65535) return false;
++
++    Exl3MoeSharedArgs p;
++    p.A = (const half*) A.data_ptr();
++    p.A_s = act ? (const half*) A_s.data_ptr() : nullptr;
++    p.indices = (const int64_t*) indices.data_ptr();
++    p.B_r = (const uintptr_t*) B_r.data_ptr();
++    p.suh_r = (const uintptr_t*) suh_r.data_ptr();
++    p.svh_r = (const uintptr_t*) svh_r.data_ptr();
++    p.B_s = (const uintptr_t*) B_s.data_ptr();
++    p.suh_s = (const uintptr_t*) suh_s.data_ptr();
++    p.svh_s = (const uintptr_t*) svh_s.data_ptr();
++    p.C_r = C_r.data_ptr();
++    p.C_s = (half*) C_s.data_ptr();
++    p.counters = (int*) counters.data_ptr();
++    p.size_k = size_k;
++    p.size_n = size_n;
++    p.n_s = n_s;
++    p.S_r = S_r;
++    p.act_limit = (float) act_limit;
++
++    const bool lds_core = exl3_gemv_lds_core();
++    const size_t smem = (lds_core ? exl3_gemv_smem_bytes(EXL3_MOE_SH_WARPS) : 0)
++                      + (size_t) EXL3_MOE_SH_WARPS * 16 * sizeof(float) + (size_t) size_k * sizeof(half);
++    const dim3 grid(size_n / 16, n_s + S_r);
++    const dim3 block(EXL3_MOE_SH_WARPS * 32);
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++
++    #define EXL3_MOE_SH_LAUNCH(a, b) \
++        if (K_r == a && K_s == b) { \
++            if (act) hipLaunchKernelGGL((exl3_moe_shared_mgemv_kernel<a, b, true>), grid, block, smem, stream, \
++                                        p, lds_core); \
++            else     hipLaunchKernelGGL((exl3_moe_shared_mgemv_kernel<a, b, false>), grid, block, smem, stream, \
++                                        p, lds_core); \
++            return true; \
++        }
++    EXL3_MOE_SH_PAIRS(EXL3_MOE_SH_LAUNCH)
++    #undef EXL3_MOE_SH_LAUNCH
++    return false;
++}
