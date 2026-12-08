@@ -401,7 +401,7 @@ except MTP; memory-round plugin defaults). "Peak" is the server's own VRAM (card
 | `fp8-48k` | fp8, 672 MiB | 49,152 | 50,846 | `0` | **14,545 MiB** (48.8k) | 1,355 MiB | 79-80 tok/s | 1,514 tok/s at 48.8k |
 
 Decode speeds in this table predate the [decode fusions](#decode-fusions) (2026-12-08), which made decode
-20-26% faster where measured (`64k` 91 tok/s, `256k-host` 83, `mtp1-64k` 91, `mtp1-128k-host` 81).
+31-38% faster without MTP and 5-20% with it (`64k` 99 tok/s, `256k-host` 90.5, `mtp1-64k` 96, `mtp1-128k-host` 91).
 
 `vision-32k` was measured through the OpenAI server (`srv_oc_vis32k_hc`): the image request named all three
 shapes and colors, and chat and tool calls worked. The 3.5k-token prefill runs at about 1.6k tok/s in every Octave
@@ -620,7 +620,8 @@ Decode was limited by the number of kernels, not by memory bandwidth. A token re
 9070 XT's 640 GB/s would allow ~290 tok/s, and the dense EXL3 GEMVs alone already run at 490-610 GB/s. But a
 graph-mode step ran 2,253 kernels, and on this card a graph node costs at least 2.37 µs even when it does almost
 nothing (`bench_graph_nodes.py`): ~5 ms of a 14 ms step. Four plugin modules cut the count to 1,663 kernels per
-token (traces `prof_graph_32k.json` / `prof_graph2_32k.json`, summarised by `trace_kernels.py`):
+token, and a kernel patch to 1,242 (traces `prof_graph_32k.json`, `prof_graph2_32k.json`, `prof_graph3_32k.json`,
+summarised by `trace_kernels.py`):
 
 | module | what it replaces | kernels per token |
 |---|---|---:|
@@ -628,22 +629,25 @@ token (traces `prof_graph_32k.json` / `prof_graph2_32k.json`, summarised by `tra
 | `gemma_norm.py` (`EXL3_GEMMA_NORM`) | GemmaRMSNorm without residual: vLLM's C++ RMSNorm takes no fp32 weight, so the IR op ran its PyTorch fallback, ~10 kernels per call | -9 per call |
 | `qsa_fused.py` (`EXL3_FUSED_QK_NORM`) | the attention layers' q/k split + norm + partial RoPE + gate copy; vLLM has a Triton kernel for it but enables it only on CUDA | ~-20 per attention layer |
 | `hc_decode.py` (`EXL3_HC_DECODE`) | hyper-connection mixing at up to 8 tokens: SiLU, the up GEMM [256 -> 8192] and the gate-mix in one kernel | -2 per call, 80 calls |
+| fork patch 0005 (`EXL3_GEMV_FUSED_HAD_IN`, `EXL3_MGEMV_FUSED_HAD_IN`, `EXL3_MGEMV_FUSED_HAD_OUT`) | the EXL3 GEMVs' separate Hadamard kernels: the input rotation of every single-matrix GEMV, both rotations of the expert multi-matrix GEMV | -421 |
 
-All four are on by default and each has a `=0` switch. Measurements (2026-12-08; offline: `offline_qwen4.py
+All are on by default and each has a `=0` switch. Measurements (2026-12-08; offline: `offline_qwen4.py
 --bench-decode 512`, median of 3 greedy 512-token decodes, `64k` flags; server: `bench_client.py` median):
 
-| setup | decode before | after |
-|---|---:|---:|
-| offline, 64k, MoE + norm + q/k + HC | 73.6 tok/s | **90.7 tok/s** |
-| server `64k` | 72 tok/s | **90.9 tok/s** |
-| server `256k-host` | 69.1 tok/s | **83.1 tok/s** |
-| server `mtp1-64k` (acceptance length 1.70-1.72) | 80-85 tok/s | **90.8 tok/s** |
-| server `mtp1-128k-host` (acceptance length 1.69-1.81) | 78-87 tok/s | **81.4 tok/s** |
-| server `2x64k-host`, two 300-token requests at once (incl. prefill) | 80.2 tok/s combined | **90.9 tok/s** combined |
+| setup | decode before | plugin modules | + patch 0005 |
+|---|---:|---:|---:|
+| offline, 64k | 73.6 tok/s | 90.7 tok/s | **98.8 tok/s** |
+| server `64k` | 72 tok/s | 90.9 tok/s | **99.2 tok/s** |
+| server `256k-host` | 69.1 tok/s | 83.1 tok/s | **90.5 tok/s** |
+| server `mtp1-64k` (acceptance length 1.70-1.72) | 80-85 tok/s | 90.8 tok/s | **95.9 tok/s** |
+| server `mtp1-128k-host` (acceptance length 1.69-1.81) | 78-87 tok/s | 81.4 tok/s | **91.2 tok/s** |
+| server `2x64k-host`, two 300-token requests at once (incl. prefill) | 80.2 tok/s combined | 90.9 tok/s | 90.6 tok/s |
 
 Steps per module, offline at 64k: MoE 73.6 -> 79.6; then q/k kernel 82.4 -> 87.0 and norm 82.4 -> 89.1, both
-90.7; HC up-mix 88.2 -> 90.9. MTP no longer pays: it verifies two tokens per step by running each weight GEMV
-once per row, so a step costs nearly two plain steps, and the fusions only shortened the plain step.
+90.7; HC up-mix 88.2 -> 90.9; patch 0005's dense input rotation 89.6 -> 91.7 and its expert rotations -> 98.8.
+MTP no longer pays: it verifies two tokens per step by running each weight GEMV once per row, so a step costs
+nearly two plain steps, and the fusions only shortened the plain step. Two-sequence steps gain little from patch
+0005 for the same reason (their dense GEMVs take the multi-row path, which keeps its separate transforms).
 
 Quality: KL against fp16 KV over the 36 probes is 0.01550 with all four (top-1 97.11%), against 0.01593 (97.04%)
 before; the kernels keep the original fp16 rounding points, and the fused q/k kernel differs from the eager
@@ -661,10 +665,26 @@ routing kernel's top-k return expert id E, a pointer past the expert tables. Tha
 with MTP and HiSparse together, where the capture inputs happened to hold NaN. The kernel now treats NaN as 0 and
 clamps ids (`test_moe_decode.py` covers NaN and inf rows).
 
-What is left (1,663 kernels, 9.85 ms of kernel time in a ~11 ms step): the EXL3 GEMVs still run their input
-Hadamard transform (and the expert GEMVs their output one) as separate kernels, 422 per token. Folding them
-into the GEMV kernels needs changes to the exllamav3 fork's kernels. After that come the 149 small fp16 GEMMs
-(HC down projections and routers) and the HC combine-norm.
+**Patch 0005** (`vllm_plugin/patches/exl3-fork/0005-gemv-fused-had-in.patch`). The fork ran each decode
+GEMV's Hadamard transforms as separate kernels: 180 input rotations, and 121 input plus 121 output rotations
+for the expert GEMVs, per token. The fork's comment said the input transform had to stay separate "since its
+output is needed grid-wide". But the input is a few KiB, so now every block rotates the whole input itself
+into LDS with the same helper (so the values are bitwise those of the old kernel), syncs once and runs the
+unchanged dot on the LDS copy. The barrier-free dot core reads A through buffer descriptors, which cannot
+address LDS, so it got a compile-time switch to read A with plain loads. The expert GEMV's output rotation uses
+the single-matrix GEMV's completion-counter pattern: the block that completes a slot's 128-column group rotates
+it, with the routing weight folded into the scale. Since the input kernel also published the parameter block
+that the later kernels read, block (0, 0) of the dot kernel now does that, and the dot kernel takes C and the
+indices from its own arguments. Every output of `bench_gemv.py` (11 dense shapes) and `test_moe_decode.py`
+(24 MoE decodes) is bitwise equal to the old build. The redundant per-block rotation costs ~1 µs on 512-block
+GEMVs in eager back-to-back calls, but in graphs the saved node wins at every width (`EXL3_GEMV_FUSED_HAD_IN_MAX_TILES`
+can cap it). One trap: the fork's Hadamard helpers index their scale array by `blockIdx.y`, written for 1-D
+grids; the expert GEMV's grid is 2-D (y = slot), so the scale pointer is offset by `-blockIdx.y * 128`. Without
+that the outputs went to NaN.
+
+What is left (1,242 kernels, 9.55 ms of kernel time in a ~10 ms step): the 149 small fp16 GEMMs (HC down
+projections and routers, `wvSplitK`, ~1 ms), the HC combine-norm (79), and the GDN layers' recurrent and conv
+kernels. The weight GEMVs now take 5.7 of the 9.55 ms.
 
 ## Open issues
 

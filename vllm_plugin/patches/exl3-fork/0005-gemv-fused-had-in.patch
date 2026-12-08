@@ -1,0 +1,487 @@
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_kernel_rdna.hip.h b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_kernel_rdna.hip.h
+index 15bb7ba..11d4c02 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_kernel_rdna.hip.h
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_kernel_rdna.hip.h
+@@ -266,10 +266,10 @@ __device__ __forceinline__ float exl3_gemv_dot_tile
+ // exl3_gemv_lds_core() -- EXL3_GEMV_LDS=1 pins the LDS core). All 32 lanes
+ // must enter (the reduction shuffles use the full warp).
+ 
+-template <int bits, int cb>
++template <int bits, int cb, bool A_LDS = false>
+ __device__ __forceinline__ float exl3_gemv_dot_tile_direct
+ (
+-    const half* __restrict__ A,        // rotated input, [size_k]
++    const half* __restrict__ A,        // rotated input, [size_k] (in LDS when A_LDS)
+     const uint16_t* __restrict__ B,    // quantized trellis for one matrix
+     const int n_tiles,                 // size_n / 16 for THIS matrix
+     const int tile_n,                  // this warp's N-tile
+@@ -296,7 +296,7 @@ __device__ __forceinline__ float exl3_gemv_dot_tile_direct
+     // per-lane 64-bit address math in the loop (experiments/0018). Offsets fit 32 bits:
+     // the largest trellis (lm_head) is 636 MB.
+     Exl3BufWords bw { exl3_make_rsrc(B), 0u };
+-    const __amdgpu_buffer_rsrc_t a_rsrc = exl3_make_rsrc(A);
++    const __amdgpu_buffer_rsrc_t a_rsrc = exl3_make_rsrc(A_LDS ? nullptr : A);
+     const uint32_t a_lane01 = ((uint32_t) r0 >> 1) * 4u;          // bytes, (A[r0], A[r0+1])
+     const uint32_t a_lane89 = (((uint32_t) r0 >> 1) + 4u) * 4u;   // bytes, (A[r0+8], A[r0+9])
+     const uint32_t tile_bytes = (uint32_t) tile_elements * 2u;
+@@ -309,11 +309,22 @@ __device__ __forceinline__ float exl3_gemv_dot_tile_direct
+         FragB frag0, frag1;
+         dq_dispatch<bits, cb>(bw, lane << 3, frag0, frag1);
+ 
+-        const uint32_t a_soff = (uint32_t) k_tile * 32u;
+-        half2_uint32 a01u(__builtin_amdgcn_raw_buffer_load_b32(a_rsrc, a_lane01, a_soff, 0));
+-        half2_uint32 a89u(__builtin_amdgcn_raw_buffer_load_b32(a_rsrc, a_lane89, a_soff, 0));
+-        half2 a01 = a01u.as_half2;
+-        half2 a89 = a89u.as_half2;
++        half2 a01, a89;
++        if constexpr (A_LDS)
++        {
++            // block-local transformed input (fused input Hadamard): buffer loads cannot address LDS
++            const half2* a2 = reinterpret_cast<const half2*>(A) + k_tile * 8 + (r0 >> 1);
++            a01 = a2[0];
++            a89 = a2[4];
++        }
++        else
++        {
++            const uint32_t a_soff = (uint32_t) k_tile * 32u;
++            half2_uint32 a01u(__builtin_amdgcn_raw_buffer_load_b32(a_rsrc, a_lane01, a_soff, 0));
++            half2_uint32 a89u(__builtin_amdgcn_raw_buffer_load_b32(a_rsrc, a_lane89, a_soff, 0));
++            a01 = a01u.as_half2;
++            a89 = a89u.as_half2;
++        }
+ 
+         accA = __builtin_amdgcn_fdot2(a01, frag0[0], accA, false);
+         accA = __builtin_amdgcn_fdot2(a89, frag0[1], accA, false);
+@@ -434,7 +445,7 @@ static inline size_t exl3_gemv_smem_bytes_splitk(int warps_per_block)
+            (size_t) warps_per_block * 16 * sizeof(float);
+ }
+ 
+-template <int bits, int cb, int WARPS_PER_BLOCK>
++template <int bits, int cb, int WARPS_PER_BLOCK, bool A_LDS = false>
+ __device__ __forceinline__ float exl3_gemv_dot_tile_splitk
+ (
+     const half* __restrict__ A,
+@@ -463,7 +474,7 @@ __device__ __forceinline__ float exl3_gemv_dot_tile_splitk
+                   A, B, size_k, n_tiles, tile_n, lane, my_sh_b, my_sh_b_quant,
+                   kb0, kb1
+               )
+-            : exl3_gemv_dot_tile_direct<bits, cb>
++            : exl3_gemv_dot_tile_direct<bits, cb, A_LDS>
+               (
+                   A, B, n_tiles, tile_n, lane, kb0, kb1
+               );
+@@ -674,7 +685,12 @@ __device__ __forceinline__ void exl3_gemv_had_out_1warp
+         (((const half*) C) + base, ((half*) C) + base, svh + base, 0.088388347648f);
+ }
+ 
+-template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK>
++// HAD_IN (patch 0005): the input Hadamard runs in the same kernel. Every block transforms the whole input
++// (size_k halves, a few KiB, L2-resident) into LDS with the separate kernel's own helper -- so the values are
++// bitwise those of exl3_gemv_rdna_had_in_kernel -- then one barrier, then the unchanged dot on the LDS copy.
++// Redundant per block but tiny next to the weight stream; saves the had_in launch (a graph node, >= 2.4 us on
++// gfx1201). LDS: exl3_gemv_smem_bytes_splitk(WARPS) + size_k * 2 bytes.
++template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, bool HAD_IN = false>
+ __global__
+ __launch_bounds__(WARPS_PER_BLOCK * 32)
+ __attribute__((amdgpu_flat_work_group_size(WARPS_PER_BLOCK * 32, WARPS_PER_BLOCK * 32)))
+@@ -687,7 +703,8 @@ void exl3_gemv_dot_had_kernel_splitk
+     int* __restrict__ counters,
+     const int size_k,
+     const int size_n,
+-    const bool lds_core
++    const bool lds_core,
++    const half* __restrict__ suh = nullptr
+ )
+ {
+     const int warp_id = __builtin_amdgcn_readfirstlane(threadIdx.x / 32);  // provably wave-uniform: keeps k-range + tile addressing scalar (0018)
+@@ -703,9 +720,19 @@ void exl3_gemv_dot_had_kernel_splitk
+     half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
+     uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+ 
+-    float accum = exl3_gemv_dot_tile_splitk<bits, cb, WARPS_PER_BLOCK>
++    const half* A_dot = A;
++    if constexpr (HAD_IN)
++    {
++        half* sh_a = (half*) (sh_red + WARPS_PER_BLOCK * 16);     // 16-byte aligned: smem_bytes_splitk % 16 == 0
++        for (int g = warp_id; g < size_k / 128; g += WARPS_PER_BLOCK)
++            had_hf_r_128_inner<true, false>(A + g * 128, sh_a + g * 128, suh + g * 128, 0.088388347648f);
++        __syncthreads();
++        A_dot = sh_a;
++    }
++
++    float accum = exl3_gemv_dot_tile_splitk<bits, cb, WARPS_PER_BLOCK, HAD_IN>
+     (
+-        A, B, size_k, n_tiles, tile_n, warp_id, lane,
++        A_dot, B, size_k, n_tiles, tile_n, warp_id, lane,
+         my_sh_b, my_sh_b_quant, sh_red, lds_core
+     );
+ 
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_rdna.hip b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_rdna.hip
+index c869f37..fb3d418 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_rdna.hip
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_rdna.hip
+@@ -177,6 +177,23 @@ int exl3_gemv_splitk_warps(int k_tiles, int n_tiles, int bszm)
+ // epilogue (bitwise-identical math, one fewer launch). Re-read per call for
+ // paired A/B; default off. Only the non-graph path is affected: the graph path
+ // keeps its three-node structure.
++// patch 0005: EXL3_GEMV_FUSED_HAD_IN=0 keeps the separate input-transform launch (A/B switch). Every block
++// redoes the transform: in eager back-to-back calls that costs ~1 us on 512-tile outputs, but in CUDA graphs the
++// saved node wins at every width measured (Qwen4 decode 89.3 -> 92 tok/s uncapped vs 90.9 capped at 256).
++// EXL3_GEMV_FUSED_HAD_IN_MAX_TILES caps it by N-tiles (16 columns each). Both read once.
++static bool exl3_gemv_fused_had_in_enabled(int n_tiles)
++{
++    static const bool on = []() {
++        const char* env = std::getenv("EXL3_GEMV_FUSED_HAD_IN");
++        return !(env && env[0] == '0');
++    }();
++    static const int max_tiles = []() {
++        const char* env = std::getenv("EXL3_GEMV_FUSED_HAD_IN_MAX_TILES");
++        return env ? atoi(env) : (1 << 30);
++    }();
++    return on && n_tiles <= max_tiles;
++}
++
+ static bool exl3_gemv_fused_had_enabled()
+ {
+     const char* env = std::getenv("EXL3_GEMV_FUSED_HAD");
+@@ -235,27 +252,8 @@ static void exl3_gemv_rdna_launch
+     cudaStream_t stream
+ )
+ {
+-    // =========================================================================
+-    // Input Hadamard transform (SUH)
+-    // =========================================================================
+     const half* gemv_input = A_ptr;
+ 
+-    if (suh_ptr && A_had_ptr)
+-    {
+-        int warps_needed = size_k / 128;
+-        int threads_per_block = 256;
+-        int blocks = (warps_needed + threads_per_block / 32 - 1) / (threads_per_block / 32);
+-
+-        hipLaunchKernelGGL
+-        (
+-            exl3_gemv_rdna_had_in_kernel,
+-            dim3(blocks), dim3(threads_per_block), 0, stream,
+-            A_ptr, A_had_ptr, suh_ptr, size_k
+-        );
+-
+-        gemv_input = A_had_ptr;
+-    }
+-
+     // =========================================================================
+     // GEMV
+     // =========================================================================
+@@ -318,6 +316,30 @@ static void exl3_gemv_rdna_launch
+         if (!had_counters) fused_had = false;   // absent under capture / alloc failure: 3 launches
+     }
+ 
++    // patch 0005: input Hadamard inside the split-K output-fused kernel (EXL3_GEMV_FUSED_HAD_IN, default 1)
++    const size_t had_in_smem = shared_mem_size + (size_t) size_k * sizeof(half);
++    const bool fused_had_in = suh_ptr && A_had_ptr && fused_had && splitk && size_k % 128 == 0
++                              && had_in_smem <= 60 * 1024 && exl3_gemv_fused_had_in_enabled(n_tiles);
++
++    // =========================================================================
++    // Input Hadamard transform (SUH), unless fused
++    // =========================================================================
++    if (suh_ptr && A_had_ptr && !fused_had_in)
++    {
++        int warps_needed = size_k / 128;
++        int threads_per_block = 256;
++        int blocks = (warps_needed + threads_per_block / 32 - 1) / (threads_per_block / 32);
++
++        hipLaunchKernelGGL
++        (
++            exl3_gemv_rdna_had_in_kernel,
++            dim3(blocks), dim3(threads_per_block), 0, stream,
++            A_ptr, A_had_ptr, suh_ptr, size_k
++        );
++
++        gemv_input = A_had_ptr;
++    }
++
+     #define LAUNCH_GEMV_WAVES_K(bits_val, codebook, warps, kernel_name) \
+         if (c_fp32) { \
+             hipLaunchKernelGGL( \
+@@ -365,8 +387,23 @@ static void exl3_gemv_rdna_launch
+                 gemv_input, B_ptr, C_ptr, svh_ptr, had_counters, size_k, size_n, lds_core); \
+         }
+ 
++    #define LAUNCH_HAD_IN_WAVES(bits_val, codebook, warps) \
++        if (c_fp32) { \
++            hipLaunchKernelGGL( \
++                (exl3_gemv_dot_had_kernel_splitk<bits_val, true, codebook, warps, true>), \
++                dim3(num_blocks), dim3(warps * 32), had_in_smem, stream, \
++                A_ptr, B_ptr, C_ptr, svh_ptr, had_counters, size_k, size_n, lds_core, suh_ptr); \
++        } else { \
++            hipLaunchKernelGGL( \
++                (exl3_gemv_dot_had_kernel_splitk<bits_val, false, codebook, warps, true>), \
++                dim3(num_blocks), dim3(warps * 32), had_in_smem, stream, \
++                A_ptr, B_ptr, C_ptr, svh_ptr, had_counters, size_k, size_n, lds_core, suh_ptr); \
++        }
++
+     #define LAUNCH_HAD_WAVES(bits_val, codebook, warps) \
+-        if (splitk) { \
++        if (fused_had_in) { \
++            LAUNCH_HAD_IN_WAVES(bits_val, codebook, warps) \
++        } else if (splitk) { \
+             LAUNCH_HAD_WAVES_K(bits_val, codebook, warps, exl3_gemv_dot_had_kernel_splitk) \
+         } else { \
+             LAUNCH_HAD_WAVES_K(bits_val, codebook, warps, exl3_gemv_dot_had_kernel) \
+@@ -411,6 +448,7 @@ static void exl3_gemv_rdna_launch
+     #undef LAUNCH_HAD_CB
+     #undef LAUNCH_HAD_WAVES
+     #undef LAUNCH_HAD_WAVES_K
++    #undef LAUNCH_HAD_IN_WAVES
+     #undef LAUNCH_GEMV
+     #undef LAUNCH_GEMV_CB
+     #undef LAUNCH_GEMV_WAVES
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip b/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip
+index c83c466..99b1e28 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip
+@@ -334,7 +334,12 @@ void exl3_mgemv_dot_kernel
+ // the single-warp form starves on (64 tiles at 1024 wide), so in practice
+ // this is the form MoE decode takes; the threshold keeps parity with the
+ // single-matrix sites.
+-template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK>
++// HAD_IN (patch 0005): the per-expert input rotation runs in this kernel instead of exl3_mgemv_had_in_kernel.
++// Each block rotates its slot's input row with its expert's SUH into LDS (the same helper, so bitwise the same
++// values), syncs once and runs the dot on the LDS copy. Since there is no prologue kernel, block (0, 0)
++// publishes C/indices/weights to the parameter block for the output-rotation kernel, and this kernel takes
++// them from its own arguments (other blocks must not read the block while it is being written).
++template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, bool HAD_IN = false>
+ __global__
+ __launch_bounds__(WARPS_PER_BLOCK * 32)
+ __attribute__((amdgpu_flat_work_group_size(WARPS_PER_BLOCK * 32, WARPS_PER_BLOCK * 32)))
+@@ -342,7 +347,7 @@ void exl3_mgemv_dot_kernel_splitk
+ (
+     const Exl3MgemvParams* __restrict__ pb,
+     const uintptr_t* __restrict__ B_list,
+-    const half* __restrict__ A_had,
++    const half* __restrict__ A_had,       // HAD_IN: the unrotated input A
+     const int size_k,
+     const int size_n,
+     const int bszm,
+@@ -350,7 +355,15 @@ void exl3_mgemv_dot_kernel_splitk
+     const int max_index,
+     const int* __restrict__ size_n_list,  // per-matrix widths; size_n is the max
+     void* const* __restrict__ c_list,     // per-matrix output bases (row 0; m == 1)
+-    const bool lds_core
++    const bool lds_core,
++    Exl3MgemvParams* __restrict__ pb_out = nullptr,     // HAD_IN only
++    void* __restrict__ C_arg = nullptr,
++    const int64_t* __restrict__ indices_arg = nullptr,
++    const half* __restrict__ weights_arg = nullptr,
++    const uintptr_t* __restrict__ suh_list = nullptr,
++    const int bszm_in = 1,
++    int* __restrict__ counters = nullptr,          // HAD_IN with counters: output rotation fused too
++    const uintptr_t* __restrict__ svh_list = nullptr
+ )
+ {
+     const int warp_id = __builtin_amdgcn_readfirstlane(threadIdx.x / 32);  // provably wave-uniform: keeps k-range + tile addressing scalar (0018)
+@@ -359,7 +372,16 @@ void exl3_mgemv_dot_kernel_splitk
+     const int tile_n = blockIdx.x;
+     const int n_tiles = size_n / 16;
+ 
+-    const int64_t* indices = pb->indices;
++    if constexpr (HAD_IN)
++    {
++        if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0)
++        {
++            pb_out->C = C_arg;
++            pb_out->indices = indices_arg;
++            pb_out->weights = weights_arg;
++        }
++    }
++    const int64_t* indices = HAD_IN ? indices_arg : pb->indices;
+     int orig_pos;
+     int mat_index = exl3_mgemv_mat_index(indices, j, bszm, min_index, max_index, &orig_pos);
+     if (mat_index < 0) return;   // whole block exits together; no sync hazard
+@@ -380,7 +402,21 @@ void exl3_mgemv_dot_kernel_splitk
+     half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
+     uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+ 
+-    float accum = exl3_gemv_dot_tile_splitk<bits, cb, WARPS_PER_BLOCK>
++    if constexpr (HAD_IN)
++    {
++        // same addressing as exl3_mgemv_had_in_kernel
++        const half* suh = (const half*) suh_list[mat_index];
++        const half* A_raw = bszm_in == 1 ? A_had : A_had + (int64_t) j * size_k;
++        half* sh_a = (half*) (sh_red + WARPS_PER_BLOCK * 16);
++        // the helpers read scale[blockIdx.y * 128 + ...] (written for 1-D grids); this grid's y is the slot
++        const int64_t y_off = (int64_t) blockIdx.y * 128;
++        for (int g = warp_id; g < size_k / 128; g += WARPS_PER_BLOCK)
++            had_hf_r_128_inner<true, false>(A_raw + g * 128, sh_a + g * 128, suh + g * 128 - y_off, 0.088388347648f);
++        __syncthreads();
++        A_j = sh_a;
++    }
++
++    float accum = exl3_gemv_dot_tile_splitk<bits, cb, WARPS_PER_BLOCK, HAD_IN>
+     (
+         A_j, B, size_k, n_tiles_j, tile_n, warp_id, lane, my_sh_b, my_sh_b_quant,
+         sh_red, lds_core
+@@ -399,10 +435,49 @@ void exl3_mgemv_dot_kernel_splitk
+         else
+         {
+             const int64_t out_idx = (int64_t) j * size_n + tile_n * 16 + lane;
++            void* C = HAD_IN ? C_arg : pb->C;
+             if constexpr (c_fp32)
+-                ((float*) pb->C)[out_idx] = accum;
++                ((float*) C)[out_idx] = accum;
+             else
+-                ((half*) pb->C)[out_idx] = __float2half(accum);
++                ((half*) C)[out_idx] = __float2half(accum);
++        }
++    }
++
++    // Fused output rotation (patch 0005, HAD_IN with counters; only without c_list): the block that completes a
++    // slot's 128-column group (8 tiles) rotates it, as exl3_mgemv_had_out_kernel would, with the routing weight
++    // folded into the scale -- the single-matrix GEMV's completion-counter pattern. Bitwise the same arithmetic.
++    if constexpr (HAD_IN)
++    {
++        if (counters)
++        {
++            __syncthreads();
++            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");   // tile stores visible before the count
++            __shared__ int sh_last;
++            int* ctr = counters + j * (size_n / 128) + (tile_n >> 3);
++            if (threadIdx.x == 0)
++                sh_last = (atomicAdd(ctr, 1) == 7) ? 1 : 0;
++            __syncthreads();
++            if (sh_last)
++            {
++                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
++                if (threadIdx.x < 32)
++                {
++                    const int seg = tile_n >> 3;
++                    // minus blockIdx.y * 128: the helpers index the scale by blockIdx.y (see the input rotation)
++                    const half* svh = (const half*) svh_list[mat_index] - (int64_t) blockIdx.y * 128;
++                    float scale = 0.088388347648f;  // 1/sqrt(128)
++                    if (weights_arg) scale *= __half2float(weights_arg[orig_pos]);
++                    const int64_t offset = (int64_t) j * size_n + seg * 128;
++                    if constexpr (c_fp32)
++                        had_ff_r_128_inner<false, true>
++                        (((const float*) C_arg) + offset, ((float*) C_arg) + offset, svh + seg * 128, scale);
++                    else
++                        had_hf_r_128_inner<false, true>
++                        (((const half*) C_arg) + offset, ((half*) C_arg) + offset, svh + seg * 128, scale);
++                }
++                if (threadIdx.x == 0)
++                    *ctr = 0;   // self-reset for the next launch / graph replay
++            }
+         }
+     }
+ }
+@@ -535,6 +610,25 @@ void exl3_mgemv_reduce_kernel
+ // of 8, so no partial blocks in practice; partial blocks are handled anyway.
+ #define EXL3_MGEMV_WARPS 8
+ 
++// patch 0005: completion counters for the fused output rotation, one int per (slot, 128-column group), at most
++// 128 slots x 64 groups. One buffer per device, allocated (and zeroed) on first use outside stream capture and
++// never freed: captured graphs keep its address; the kernel resets each counter after use.
++#define EXL3_MGEMV_MAX_GROUPS 64
++static int* exl3_mgemv_had_counters(int device, bool allow_alloc)
++{
++    static std::mutex mtx;
++    static int* bufs[64] = {};
++    if (device < 0 || device >= 64) return nullptr;
++    std::lock_guard<std::mutex> lk(mtx);
++    if (bufs[device] || !allow_alloc) return bufs[device];
++    int* p = nullptr;
++    const size_t bytes = (size_t) 128 * EXL3_MGEMV_MAX_GROUPS * sizeof(int);
++    if (hipMalloc(&p, bytes) != hipSuccess) return nullptr;
++    if (hipMemset(p, 0, bytes) != hipSuccess) { hipFree(p); return nullptr; }
++    bufs[device] = p;
++    return p;
++}
++
+ bool exl3_mgemv_try_launch
+ (
+     const half* A_ptr,
+@@ -593,9 +687,36 @@ bool exl3_mgemv_try_launch
+     Exl3MgemvParams* pb = exl3_mgemv_param_block(device, graph == nullptr);
+     if (!pb) return false;
+ 
++    // patch 0005: input rotation inside the split-K dot kernel (EXL3_MGEMV_FUSED_HAD_IN, default 1), not with
++    // exllamav3's own graph patching (its recorded sites are this prologue kernel's arguments)
++    const int n_tiles_fh = size_n / 16;
++    const bool splitk_fh = exl3_gemv_splitk_enabled() && n_tiles_fh <= EXL3_GEMV_SPLITK_MAX_TILES;
++    const int warps_fh = splitk_fh ? exl3_gemv_splitk_warps(size_k / 16, n_tiles_fh, bszm) : EXL3_MGEMV_WARPS;
++    const size_t smem_fh = exl3_gemv_smem_bytes_splitk(warps_fh) + (size_t) size_k * sizeof(half);
++    static const bool fused_had_in_env = []() {
++        const char* env = std::getenv("EXL3_MGEMV_FUSED_HAD_IN");
++        return !(env && env[0] == '0');
++    }();
++    const bool fused_had_in = fused_had_in_env && graph == nullptr && splitk_fh && smem_fh <= 60 * 1024;
++
++    // output rotation fused as well (EXL3_MGEMV_FUSED_HAD_OUT, default 1): needs the counters, which are only
++    // allocated outside capture, and the plain [slot, size_n] output layout
++    static const bool fused_had_out_env = []() {
++        const char* env = std::getenv("EXL3_MGEMV_FUSED_HAD_OUT");
++        return !(env && env[0] == '0');
++    }();
++    int* had_counters = nullptr;
++    if (fused_had_in && fused_had_out_env && !c_list && size_n / 128 <= EXL3_MGEMV_MAX_GROUPS)
++    {
++        hipStreamCaptureStatus capture_status;
++        if (hipStreamIsCapturing(stream, &capture_status) == hipSuccess)
++            had_counters = exl3_mgemv_had_counters(device, capture_status == hipStreamCaptureStatusNone);
++    }
++
+     // -------------------------------------------------------------------------
+-    // 1. Prologue + input rotation
++    // 1. Prologue + input rotation (unless fused)
+     // -------------------------------------------------------------------------
++    if (!fused_had_in)
+     {
+         int k_warps = size_k / 128;
+         int blocks = CEIL_DIVIDE(bszm * k_warps * 32, 256);
+@@ -652,8 +773,31 @@ bool exl3_mgemv_try_launch
+                     size_n_list, c_list, lds_core); \
+             }
+ 
++        #define LAUNCH_MGEMV_FH(bits_val, codebook, warps_val) \
++            if (c_fp32) { \
++                hipLaunchKernelGGL( \
++                    (exl3_mgemv_dot_kernel_splitk<bits_val, true, codebook, warps_val, true>), \
++                    grid, block, smem_fh, stream, \
++                    pb, B_ptr_ptr, A_ptr, size_k, size_n, bszm, min_index, max_index, \
++                    size_n_list, c_list, lds_core, pb, C_ptr, indices_ptr, weights_ptr, suh_ptr_ptr, bszm_in, \
++                    had_counters, svh_ptr_ptr); \
++            } else { \
++                hipLaunchKernelGGL( \
++                    (exl3_mgemv_dot_kernel_splitk<bits_val, false, codebook, warps_val, true>), \
++                    grid, block, smem_fh, stream, \
++                    pb, B_ptr_ptr, A_ptr, size_k, size_n, bszm, min_index, max_index, \
++                    size_n_list, c_list, lds_core, pb, C_ptr, indices_ptr, weights_ptr, suh_ptr_ptr, bszm_in, \
++                    had_counters, svh_ptr_ptr); \
++            }
++
+         #define LAUNCH_MGEMV_CB(bits_val, codebook) \
+-            if (splitk) { \
++            if (fused_had_in) { \
++                switch (warps) { \
++                    case 4:  LAUNCH_MGEMV_FH(bits_val, codebook, 4) break; \
++                    case 8:  LAUNCH_MGEMV_FH(bits_val, codebook, 8) break; \
++                    case 16: LAUNCH_MGEMV_FH(bits_val, codebook, 16) break; \
++                } \
++            } else if (splitk) { \
+                 switch (warps) { \
+                     case 4:  LAUNCH_MGEMV_FP(bits_val, codebook, 4,  exl3_mgemv_dot_kernel_splitk) break; \
+                     case 8:  LAUNCH_MGEMV_FP(bits_val, codebook, 8,  exl3_mgemv_dot_kernel_splitk) break; \
+@@ -684,11 +828,13 @@ bool exl3_mgemv_try_launch
+         #undef LAUNCH_MGEMV
+         #undef LAUNCH_MGEMV_CB
+         #undef LAUNCH_MGEMV_FP
++        #undef LAUNCH_MGEMV_FH
+     }
+ 
+     // -------------------------------------------------------------------------
+-    // 3. Output rotation (+ routing weight)
++    // 3. Output rotation (+ routing weight), unless fused into the dot kernel
+     // -------------------------------------------------------------------------
++    if (!had_counters)
+     {
+         int n_warps = size_n / 128;
+         int blocks = CEIL_DIVIDE(bszm * n_warps * 32, 256);
