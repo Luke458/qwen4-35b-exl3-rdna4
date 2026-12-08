@@ -257,6 +257,37 @@ def _plain_weight(mod):
     return w
 
 
+def _down_module(hc):
+    return getattr(hc, "input_mix_weight_down_block_inject", None) if getattr(hc, "use_combine", False) \
+        else getattr(hc, "input_mix_weight_down", None)
+
+
+def _host_weight(mod):
+    """Give an fp16 weight that will be quantized to int8 after loading a host-memory parameter from construction
+    on: loading fills it on the host and quantization stages one site at a time through the GPU. Quantizing GPU
+    copies instead left ~330 MiB of freed fp16 weights as holes in segments shared with the other parameters (the
+    allocator cannot return them) and held all of them on the GPU at once while loading."""
+    w = _plain_weight(mod) if mod is not None else None
+    if w is None or not w.is_cuda:
+        return
+    mod._exl3_host_weight = w.device
+    w.data = torch.empty(w.shape, dtype=w.dtype, device="cpu")  # same parameter (its weight_loader), host storage
+
+
+def _restore_host_weight(mod):
+    """A hosted weight that was not quantized (shape or setting declined) goes back to the GPU."""
+    dev = mod.__dict__.pop("_exl3_host_weight", None) if mod is not None else None
+    w = getattr(mod, "weight", None)
+    if dev is not None and isinstance(w, torch.Tensor) and w.device.type == "cpu" and w.numel():
+        w.data = w.data.to(dev)
+
+
+def _on_gpu(mod, w):
+    """The weight on its module's GPU (a hosted weight is staged; the copy is freed after quantization)."""
+    dev = mod.__dict__.get("_exl3_host_weight")
+    return w.data.to(dev) if dev is not None and not w.is_cuda else w.data
+
+
 def _quantize_hc_up(hc):
     """Quantize GatedResidual.input_mix_weight_up to per-row symmetric int8 after weight load, freeing the
     fp16 parameter (~2 MiB net per HC site, ~162 MiB across Qwen4's 81 sites) and replacing its eager
@@ -265,16 +296,18 @@ def _quantize_hc_up(hc):
         return
     mod = getattr(hc, "input_mix_weight_up", None)
     w = _plain_weight(mod) if mod is not None else None
-    if w is None or not w.is_cuda or tuple(w.shape) != (hc.hyper_hidden_size, hc.hc_lowrank):
+    if w is None or not (w.is_cuda or "_exl3_host_weight" in mod.__dict__) \
+            or tuple(w.shape) != (hc.hyper_hidden_size, hc.hc_lowrank):
         return
     if not (hc.hc_lowrank & (hc.hc_lowrank - 1) == 0 and hc.hc_count <= 4
             and (hc.hidden_size // UP_BLOCK_H) * UP_BLOCK_H == hc.hidden_size
             and hc.hidden_size % DOWN_CHUNK == 0 and not hc.hc_two_stage_max_tokens):
         return
-    wq, sc = quantize_up_weight_int8(w)
+    wq, sc = quantize_up_weight_int8(_on_gpu(mod, w))
     mod.register_buffer("_exl3_wq", wq, persistent=False)
     mod.register_buffer("_exl3_sc", sc, persistent=False)
-    mod.weight = torch.nn.Parameter(torch.empty(0, dtype=torch.float16, device=w.device), requires_grad=False)
+    mod.weight = torch.nn.Parameter(torch.empty(0, dtype=torch.float16, device=wq.device), requires_grad=False)
+    mod.__dict__.pop("_exl3_host_weight", None)
     hc.__dict__["_exl3_up_int8"] = (wq, sc)
     hc.__dict__.pop("_exl3_hcd", None)
 
@@ -294,25 +327,25 @@ def _quantize_hc_down(hc):
     """Quantize dense fp16 GatedResidual down-projection [272, 8192] (when EXL3_HC_EXL3=0) to W8A16 g128 int8."""
     if not DOWN_INT8 or hc.__dict__.get("_exl3_down_int8"):
         return
-    mod = getattr(hc, "input_mix_weight_down_block_inject", None) if getattr(hc, "use_combine", False) \
-        else getattr(hc, "input_mix_weight_down", None)
+    mod = _down_module(hc)
     w = _plain_weight(mod) if mod is not None else None
-    if w is None or not w.is_cuda:
+    if w is None or not (w.is_cuda or "_exl3_host_weight" in mod.__dict__):
         return
     n, k = w.shape
     from . import w8a16_linear
     if k % w8a16_linear.GROUP_SIZE != 0 or n < 16 or k < 1024:
         return
     with torch.no_grad():
-        wq, sc_t = w8a16_linear.quantize_w8a16_g128(w.data)
+        wq, sc_t = w8a16_linear.quantize_w8a16_g128(_on_gpu(mod, w))
         _, _, _, sk, _ = w8a16_linear._pick_config(16, n, k)
         if sk > 1:
-            w8a16_linear.reserve_splitk_ws(w.device, sk * 16 * n)
+            w8a16_linear.reserve_splitk_ws(wq.device, sk * 16 * n)
         mod.register_buffer("exl3_wq", wq, persistent=False)
         mod.register_buffer("exl3_sc_t", sc_t, persistent=False)
         mod.quant_method = w8a16_linear.W8A16G128LinearMethod()
         if "weight" in mod._parameters:
             del mod._parameters["weight"]
+        mod.__dict__.pop("_exl3_host_weight", None)
     hc.__dict__["_exl3_down_int8"] = True
     hc.__dict__.pop("_exl3_hcd", None)
     logger.info_once("exl3rocm: %s=1: Qwen4 hyper-connection down-projections quantized to W8A16 g128 int8 "
@@ -364,11 +397,22 @@ def install():
         return
     orig_mix, orig_cm = cls.mix, cls.combine_and_mix
     orig_post = cls.process_weights_after_loading
+    orig_init = cls.__init__
+
+    def __init__(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        if not getattr(self, "hc_two_stage_max_tokens", 0):  # the two-stage path folds the fp16 down weight
+            if UP_INT8:
+                _host_weight(getattr(self, "input_mix_weight_up", None))
+            if DOWN_INT8:
+                _host_weight(_down_module(self))
 
     def process_weights_after_loading(self):
         orig_post(self)
         _quantize_hc_up(self)
         _quantize_hc_down(self)
+        _restore_host_weight(getattr(self, "input_mix_weight_up", None))
+        _restore_host_weight(_down_module(self))
 
     def _down(self, xn):
         if self.use_combine:
@@ -403,6 +447,7 @@ def install():
             d, injection = _down(self, xn)
         return hidden_states, up_mix(d, xn, w_up, self.hc_count, self.hc_lowrank), injection
 
+    cls.__init__ = __init__
     cls.process_weights_after_loading = process_weights_after_loading
     cls.mix = mix
     cls.combine_and_mix = combine_and_mix

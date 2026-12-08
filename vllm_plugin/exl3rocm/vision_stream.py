@@ -1,9 +1,10 @@
 """EXL3_VISION_STREAM=1: run the Qwen3-VL vision tower on the GPU with its weights in pinned host memory.
 
 The tower's bf16/fp16 weights take 0.83 GiB of VRAM for a model that runs only when a new image arrives. Here the
-tower loads and runs its first forward (vLLM's startup encoder pass, before the KV cache is allocated) on the GPU
-as usual; that first forward then moves the parameters of every block and merger to pinned host memory and
-releases the freed VRAM. From then on each of those modules copies its weights to the GPU right before it runs
+tower loads on the GPU as usual; its first forward (vLLM's startup encoder pass, before the KV cache is allocated)
+first moves the parameters of every block and merger to pinned host memory and releases the freed VRAM, so the
+startup pass itself runs streamed and the startup peak does not hold the whole tower next to the encoder
+activations. From then on each of those modules copies its weights to the GPU right before it runs
 (its forward is wrapped; stream-ordered, from pinned memory) and drops them right after, so VRAM holds one module's weights (~30 MiB)
 plus the activations. The patch embedding and the position table stay on the GPU (a few MiB; the table is read
 directly, not through a forward call). A 1 MP image re-reads the 0.83 GiB over PCIe per encode (~35 ms at
@@ -95,9 +96,12 @@ def install():
 
     def forward(self, x, grid_thw, *args, **kwargs):
         if not getattr(self, "_exl3_streamed", False):
-            out = orig_forward(self, x, grid_thw, *args, **kwargs)
+            # weights are final by the first forward; converting before it keeps the startup encoder pass streamed
             self._exl3_streamed = True
             _convert(self)
+            out = orig_forward(self, x, grid_thw, *args, **kwargs)
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()  # and the startup pass's activation segments (a 1 MP dummy image)
             return out
         return orig_forward(self, x, grid_thw, *args, **kwargs)
 

@@ -541,6 +541,24 @@ def _install_sched_debug() -> None:
     cls.update_residency = update_residency
 
 
+_TOPK_SHARED: dict = {}
+
+
+def _share_topk_buffer(layer, config, kwargs):
+    """The target model's QSA layers share one top-k index buffer (max_num_batched_tokens x indexer width, 8 MiB
+    each at 1,024 tokens): each layer writes it and reads it back inside its own forward. The MTP layer keeps its
+    own, because the drafter carries its step-0 rows across draft steps (compact_topk_indices)."""
+    buf = getattr(layer, "topk_indices_buffer", None)
+    lid = kwargs.get("layer_id")
+    if (os.environ.get("EXL3_QSA_SHARED_TOPK", "1") == "0" or not isinstance(buf, torch.Tensor) or lid is None
+            or lid >= int(getattr(config, "num_hidden_layers", 0)) or "mtp" in str(kwargs.get("prefix", ""))):
+        return
+    key = (buf.device, tuple(buf.shape), buf.dtype)
+    shared = _TOPK_SHARED.setdefault(key, buf)
+    if shared is not buf:
+        layer.topk_indices_buffer = shared
+
+
 def install() -> None:
     if os.environ.get("EXL3_HISPARSE_QSA", "1") == "0":
         return
@@ -566,6 +584,7 @@ def install() -> None:
     @functools.wraps(orig_init)
     def __init__(self, *args, vllm_config, config, **kwargs):
         orig_init(self, *args, vllm_config=vllm_config, config=config, **kwargs)
+        _share_topk_buffer(self, config, kwargs)
         self.index_group = None
         self.hisparse_cache = None
         if not _hisparse_on(vllm_config):

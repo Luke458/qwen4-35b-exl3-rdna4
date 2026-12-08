@@ -293,6 +293,37 @@ def note_vllm_config():
         pass
 
 
+_QSA_SCORE_NOSPEC = ("stride_logits_row", "num_rows", "num_columns", "num_requests")
+
+
+def install_qsa_score_kernel_nospec():
+    """One compiled QSA scoring kernel instead of one per call shape. Triton specializes integer arguments that
+    equal 1 or divide by 16, and the scoring kernel's row count, column count, request count and logits row
+    stride change from call to call (prompt length, MTP rows, warmup's one-token batches): a 64k run compiled 5
+    to 6 variants, some of them mid-serving on a new prompt length, and the Triton cache held 225. Each variant
+    also spilled a different amount (360-476 bytes per lane), and ROCr keeps the previous scratch buffer each
+    time a dispatch needs a larger one. None of the four arguments sizes a loop or a vector access; prefill speed
+    is unchanged (64k needle 1,473-1,530 tok/s before and after)."""
+    if os.environ.get("EXL3_QSA_SCORE_NOSPEC", "1") == "0":
+        return False
+    try:
+        import triton
+        from vllm.models.qwen4_exp.amd.ops import qsa as qops
+    except Exception:  # noqa: BLE001
+        return False
+    k = getattr(qops, "_qsa_mqa_paged_kernel", None)
+    if k is None or getattr(k, "_exl3_nospec", False):
+        return True
+    names = [p.name for p in getattr(k, "params", [])]
+    if not all(n in names for n in _QSA_SCORE_NOSPEC):
+        logger.warning("exl3rocm: QSA scoring kernel signature changed; leaving its specialization alone")
+        return False
+    nk = triton.jit(do_not_specialize=list(_QSA_SCORE_NOSPEC))(k.fn)
+    nk._exl3_nospec = True
+    qops._qsa_mqa_paged_kernel = nk
+    return True
+
+
 def install_qsa_logits_buffer():
     """The QSA indexer's paged scoring (ops/qsa.py qsa_mqa_paged) allocates fp32 logits [rows, columns] per call,
     with columns = context / 4: one chunk step at 48k context is 47 MiB, and every prefill step asks for a
@@ -309,6 +340,10 @@ def install_qsa_logits_buffer():
         return True
     orig = qops.qsa_mqa_paged
     real_torch = qops.torch
+    if os.environ.get("EXL3_QSA_LOGITS_MIB") and hasattr(qops, "_LOGITS_WORKSPACE_BYTES"):
+        # vLLM's per-call chunking limit, and with it this buffer: smaller splits a prefill's indexer scoring
+        # into more calls over fewer rows (serve-qwen4.sh sets 32)
+        qops._LOGITS_WORKSPACE_BYTES = int(float(os.environ["EXL3_QSA_LOGITS_MIB"]) * 2**20)
     cap_bytes = getattr(qops, "_LOGITS_WORKSPACE_BYTES", 128 * 2**20)
 
     class _Proxy:  # torch, except that the logits allocation of this one call is a view of the buffer

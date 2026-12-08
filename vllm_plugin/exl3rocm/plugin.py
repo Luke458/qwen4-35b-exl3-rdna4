@@ -845,6 +845,7 @@ def _install_qwen4_hc_exl3():
         qwen4.install_hc_exl3(quant_config)
         if os.environ.get("EXL3_QSA_LOGITS_BUFFER", "1") != "0":
             qwen4.install_qsa_logits_buffer()
+        qwen4.install_qsa_score_kernel_nospec()
     except Exception as e:  # noqa: BLE001
         logger.warning("exl3rocm: Qwen4 HC / QSA hooks unavailable: %r", e)
 

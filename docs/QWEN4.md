@@ -392,7 +392,7 @@ except MTP; memory-round plugin defaults). "Peak" is the server's own VRAM (card
 | `64k` | Octave, 480 MiB | 65,536 | 68,812 | `0` | **14,431 MiB** (62k prompt) | 1,469 MiB | 72 tok/s | 1,744 tok/s at 62k |
 | `128k` | Octave, 900 MiB | 131,072 | 145,840 | `0` | **14,921 MiB** (125k) | 979 MiB | 71-73 tok/s | 1,740 tok/s at 125k |
 | `160k` | Octave, 1,150 MiB | 163,840 | 192,416 | `down` | **14,928 MiB** (155k) | 972 MiB | 70-71 tok/s | 1,689 tok/s at 155k |
-| `256k-host` (default; prefix caching) | Octave, 540 MiB GPU + 2 GiB host | 262,144 | 262,144 | `down` | **14,590 MiB** (250k prompt + 2 cached follow-ups) | 1,310 MiB | 67-68 tok/s; 62-63 tok/s at 250k | 1,420-1,580 tok/s at 250k |
+| `256k-host` (default until 2026-12-09; prefix caching) | Octave, 540 MiB GPU + 2 GiB host | 262,144 | 262,144 | `down` | **14,590 MiB** (250k prompt + 2 cached follow-ups) | 1,310 MiB | 67-68 tok/s; 62-63 tok/s at 250k | 1,420-1,580 tok/s at 250k |
 | `vision-256k-host` (GPU tower, weights streamed from host; prefix caching) | Octave, 540 MiB GPU + 2 GiB host | 262,144 | 262,144 | `down` | **14,711 MiB** (3 images, 250k prompt, follow-ups) | 1,189 MiB | 62-67 tok/s | 1,436 tok/s at 250k |
 | `mtp1-128k-host` (prefix caching, graphs for 1-2 tokens) | Octave, 440 MiB GPU + 2 GiB host | 131,072 | 131,072 | `down` | **15,054 MiB** (125k prompt + 2 cached follow-ups) | 846 MiB | 78-87 tok/s; 80 tok/s at 125k | 1,544 tok/s at 125k |
 | `2x64k-host` (two sequences, prefix caching, graphs for 1-2) | Octave, 500 MiB GPU + 2 GiB host | 65,536 | 65,536 each | `down` | **14,960 MiB** (two 60k prompts at once, follow-ups) | 940 MiB | 67 tok/s; 94.5 tok/s combined | ~1,540 tok/s combined at 60k |
@@ -404,6 +404,45 @@ except MTP; memory-round plugin defaults). "Peak" is the server's own VRAM (card
 
 Decode speeds in this table predate the [decode fusions](#decode-fusions) (2026-12-08), which made decode
 31-38% faster without MTP and 5-20% with it (`64k` 99 tok/s, `256k-host` 90.5, `mtp1-64k` 96, `mtp1-128k-host` 91).
+
+#### Vision + MTP-2 with host K/V (2026-12-09, the new default)
+
+`vision-mtp2-128k-host` (default), `vision-mtp2-256k-host` and `mtp2-128k-host`: streamed GPU vision tower, MTP-2
+(graphs for 1 and 3 tokens), HiSparse 2 GiB host K/V with prefix caching, `device_buffer_size` 6,153. Measured through
+the server (`experiments/0030-vllm-main/run_profile.sh` with `LONG=`, `IMAGE=1`, `BENCH=1` and one sampled request);
+peak = card peak minus desktop baseline, with the server processes' own fdinfo VRAM in brackets:
+
+| profile | context | KV pool | peak | decode (median, `bench_client.py`) | long prompt |
+|---|---:|---:|---:|---:|---|
+| `vision-mtp2-128k-host` | 130,048 | 600 MiB | 14,602 MiB (14,543) | 166.5 tok/s | 127,939-token needle 5/5 in 83.9 s, follow-ups 1.4-1.7 s |
+| `vision-mtp2-256k-host` | 259,072 | 720 MiB | 14,842 MiB (14,759) | 167.6 tok/s | 257,987-token needle 5/5 in 180.5 s, follow-up 1.6 s |
+| `mtp2-128k-host` | 130,048 | 600 MiB | 14,604 MiB (14,544) | 155.8 tok/s | 127,939-token needle 5/5 |
+
+The contexts stop short of 128k / 256k because the plugin's KV check wants one full request to fit the pool
+(below that vLLM can stall a prompt near `max_model_len`). MTP-3 cannot run with HiSparse: its residency resolver
+keeps `4 * (2 * (rows * 2,051 + 1) + 3 * ceil(ring / 32) + 7) + 2 * ring` bytes of LDS per block, 65,682 bytes at 4
+rows even with a 1-row ring; MTP-2 fits up to a 6,153-row ring (63,882 bytes). The old `mtp3-128k-host` profile
+failed at startup and was replaced by `mtp2-128k-host`.
+
+VRAM work for these profiles (64k vision + MTP-2 server-own fdinfo 14,647 -> 14,412 MiB):
+
+- INT8 hyper-connections loaded without fp16 holes: the fp16 `hc_up` / `hc_down` parameters are host tensors from
+  construction, are loaded there, and are quantized on the GPU one at a time. Before, each layer's freed fp16
+  weight left a hole in a 20 MiB allocator segment (~330 MiB unreturnable; reserved after init 13,678 -> 13,206 MiB
+  at 256k).
+- The streamed vision tower converts before vLLM's startup encoder pass, so that pass no longer holds the whole
+  tower next to its activations.
+- One top-k index buffer for the 40 target QSA layers (MTP keeps its own), one compiled QSA scoring kernel (Triton
+  had specialized it on row / column / request counts: 5-6 variants per run, some compiled mid-serving, each with a
+  different spill size), a 32 MiB QSA logits chunk limit (`EXL3_QSA_LOGITS_MIB`) and a 4 MiB hipBLASLt workspace
+  (`HIPBLASLT_WORKSPACE_SIZE=4096`; torch's default is 76 MiB per GEMM stream). Prefill speed is unchanged
+  (64k needle 1,473-1,530 tok/s, 128k 1,483).
+
+What stays outside torch (~690 MiB with the 32 MiB scratch limit, flat from 64k to 256k): GPU code objects in VRAM
+(~400 MiB; the sampler's top-k/top-p path alone loads ~70 MiB of sort/topk kernels, which greedy-only tests never
+see), five hipBLASLt handles at 25 MiB (one per stream or thread that runs a GEMM, three of them from graph-capture
+streams), and ROCr scratch, which keeps the old buffer each time a larger spill size arrives. Priming scratch at its
+largest size first, `HSA_SCRATCH_MEM`, `HSA_NO_SCRATCH_RECLAIM` and `hipExtLimitScratchCurrent` changed nothing.
 
 `vision-32k` was measured through the OpenAI server (`srv_oc_vis32k_hc`): the image request named all three
 shapes and colors, and chat and tool calls worked. The 3.5k-token prefill runs at about 1.6k tok/s in every Octave

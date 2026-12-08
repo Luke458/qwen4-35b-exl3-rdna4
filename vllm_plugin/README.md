@@ -36,7 +36,7 @@ Status: experimental. Tested with two checkpoints on one GPU: Mia-AiLab's Qwen4-
 | `exl3rocm/octave.py` | Octave KV exact-window tables sized by `max_num_seqs` |
 | `exl3rocm/vision_cpu.py` | `EXL3_VISION_CPU=1`: the Qwen3-VL vision tower on the CPU in fp32 (the `vision-64k` / `vision-128k` profiles) |
 | `exl3rocm/dflash.py` | DFlash2 drafter support for Qwen4 (target taps, shared EXL3 head, fp16 residual scaling, host codebooks, W8A16 G128 INT8 `EXL3_DFLASH_INT8=1`, draft-vocab `compute_candidates` `EXL3_DFLASH_DRAFT_VOCAB=1`, zero-clone taps `EXL3_DFLASH_ZERO_CLONE=1`) |
-| `exl3rocm/vision_stream.py` | `EXL3_VISION_STREAM=1`: the vision tower on the GPU with its weights in pinned host memory, copied in block by block per image (the `vision-256k-host` profile) |
+| `exl3rocm/vision_stream.py` | `EXL3_VISION_STREAM=1`: the vision tower on the GPU with its weights in pinned host memory, copied in block by block per image (the `vision-256k-host` and `vision-mtp2-*` profiles); the startup encoder pass already runs streamed |
 | `exl3rocm/hisparse_qsa.py` | Qwen4 QSA main K/V in pinned host RAM through vLLM's HiSparse on the AMD/Octave path (the `*-host` profiles, with or without MTP); shared prefill staging, chunked resident gather, allocator trim, exact-ring reset on request admission (prefix caching); env: `EXL3_HISPARSE_EXACT=0` (no exact ring), `EXL3_HISPARSE_TRIM_MIB`, `EXL3_HISPARSE_PERSISTENT_STAGING=0`, `EXL3_HISPARSE_MEMLOG=N` (memory log) |
 | `exl3rocm/octave_exact.py`, `exl3rocm/csrc/octave_exact/` | Octave sparse attention with exact recent/sink rows keyed by logical position (for HiSparse's hot and staged rows): vLLM's `geometry.hip` patched at build time, JIT-built on first use into `~/.cache/exl3rocm` |
 | `exl3rocm/kv_dequant.py` | Triton gather + dequantize of 8-bit and 4-bit KV blocks for prefill attention |
@@ -87,20 +87,28 @@ builds bit for bit.
 Profiles, flags and measurements are in `../serve-qwen4.sh`, [`docs/BANDWIDTH_OPTIMIZATION_PLAN.md`](../docs/BANDWIDTH_OPTIMIZATION_PLAN.md), and [`docs/QWEN4.md`](../docs/QWEN4.md#16-gb-profiles).
 Common flags: `--max-num-seqs 1 --max-num-batched-tokens 1024 --tokenizer-mode hf
 --reasoning-parser qwen4 --enable-auto-tool-choice --tool-call-parser qwen4`, with `VLLM_USE_BREAKABLE_CUDAGRAPH=1`,
-`EXL3_EXPANDABLE_SEGMENTS=0`, `EXL3_HC_EXL3=0`, and `HSA_SCRATCH_SINGLE_LIMIT=33554432`. All but the host profiles add `--no-enable-prefix-caching`. Text profiles add `--language-model-only` and `EXL3_TEXT_ONLY=1`.
+`EXL3_EXPANDABLE_SEGMENTS=0`, `EXL3_HC_EXL3=0`, `HSA_SCRATCH_SINGLE_LIMIT=33554432`, `HIPBLASLT_WORKSPACE_SIZE=4096`
+(torch's hipBLASLt workspace per GEMM stream: 4 MiB instead of 76) and `EXL3_QSA_LOGITS_MIB=32`. All but the host profiles add `--no-enable-prefix-caching`. Text profiles add `--language-model-only` and `EXL3_TEXT_ONLY=1`.
 "Peak" is the server's own VRAM (card peak minus desktop baseline); desktop headroom is `15,900 MiB − peak`.
 
 | profile | KV flags | spec / mode flags | peak | decode (`--bench-mtp 512`) |
 |---|---|---|---:|---|
-| `256k-host` (default) | `octave_k3v4`, `262144`, `566231040` | `--enable-prefix-caching`, HiSparse 2 GiB host, `[1]` | ~14,430 MiB | **129.3 tok/s** (short) |
+| `vision-mtp2-128k-host` (default) | `octave_k3v4`, `130048`, `629145600` | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6153, streamed vision tower | 14,610 MiB | **166.5 tok/s** served (median, `bench_client.py`) |
+| `vision-mtp2-256k-host` | `octave_k3v4`, `259072`, `754974720` | as above | 14,850 MiB | **167.6 tok/s** served |
+| `mtp2-128k-host` | `octave_k3v4`, `130048`, `629145600` | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6153 | 14,610 MiB | 155.8 tok/s served |
+| `256k-host` | `octave_k3v4`, `262144`, `566231040` | `--enable-prefix-caching`, HiSparse 2 GiB host, `[1]` | ~14,430 MiB | **129.3 tok/s** (short) |
 | `mtp3-64k` | `octave_k3v4`, `65536`, `629145600` | MTP-3, `[1,4]` | 14,861 MiB | **208.7 tok/s** (255 code / 269 math) |
 | `mtp2-64k` | `octave_k3v4`, `65536`, `629145600` | MTP-2, `[1,3]` | 14,860 MiB | **208.1 tok/s** (239 code / 245 math) |
-| `mtp3-128k-host` | `octave_k3v4`, `131072`, `461373440` | MTP-3, `[1,4]`, HiSparse 2 GiB host + PC | ~14,950 MiB | MTP-3 + 128k context |
 | `dflash2-16k` | `octave_k3v4`, `16384`, `680000000` | DFlash2 `N=5` INT8, `[1,6]` | 14,645 MiB | **198.7 tok/s** (**276 code / 298 math**) |
 | `dflash2-n7-16k` | `octave_k3v4`, `16384`, `870000000` | DFlash2 `N=7` INT8, `[1,8]` | 14,857 MiB | **174.1 tok/s** (260 code / 288 math) |
 | `mtp4-32k` | `octave_k3v4`, `32768`, `680000000` | MTP-4, `[1,5]` | 14,948 MiB | **199.8 tok/s** (246 code / 256 math) |
 | `64k` | `octave_k3v4`, `65536`, `503316480` | plain GPU-only, `[1]` | ~14,270 MiB | **129.3 tok/s** |
 | `fp8-48k` | `fp8`, `49152`, `704643072` | plain GPU-only, `[1]` | ~14,385 MiB | 8-bit KV alternative |
+
+HiSparse with MTP: the residency resolver needs `4 * (2 * (rows * 2,051 + 1) + 3 * ceil(ring / 32) + 7) + 2 * ring`
+bytes of LDS per block (`rows` = decode query length, `ring` = `hisparse_config.device_buffer_size`). MTP-2 (3 rows)
+fits 64 KiB only at `ring` <= 6,153 (63,882 bytes); MTP-3 (4 rows) needs 65,682 bytes even at `ring` = 1, so there is
+no MTP-3 host profile.
 
 `serve-qwen4.sh --list` shows every profile, including `mtp1-64k`, `mtp1-128k-host`, `128k`, `160k`, `2x64k-host`, and `vision-*`.
 
@@ -116,7 +124,9 @@ Qwen4 switches (defaults in parentheses):
 - `EXL3_ROWWISE_MAX` (4): linear layers on 2..N rows that the multi-row GEMV cannot take (it is `mul1`-only) run the
   single-row GEMV per row instead of reconstructing the fp16 weight; this made MTP pay off on `mcg` checkpoints
   before the decode fusions (now MTP is no faster than plain decode);
-- `EXL3_HC_EXL3` (0): 0 dequantizes hyper-connection weights at load and quantizes `hc_up` (per-row INT8, `EXL3_HC_UP_INT8=1`) and `hc_down` (group-128 W8A16 single-kernel Triton WMMA, `EXL3_HC_DOWN_INT8=1`), freeing ~340 MiB over fp16 (~160–180 MiB smaller than `down`) while running faster across `M=1..8` (+0.0015 nats PPL over 24k tokens); `down` keeps `hc_down` as EXL3; `all` keeps both as EXL3;
+- `EXL3_HC_EXL3` (0): 0 dequantizes hyper-connection weights at load (the fp16 `hc_up` / `hc_down` parameters live in host
+  memory from construction, so loading and quantizing them leaves no fp16-sized holes in the caching allocator:
+  -470 MiB reserved after init at 256k) and quantizes `hc_up` (per-row INT8, `EXL3_HC_UP_INT8=1`) and `hc_down` (group-128 W8A16 single-kernel Triton WMMA, `EXL3_HC_DOWN_INT8=1`), freeing ~340 MiB over fp16 (~160–180 MiB smaller than `down`) while running faster across `M=1..8` (+0.0015 nats PPL over 24k tokens); `down` keeps `hc_down` as EXL3; `all` keeps both as EXL3;
 - `EXL3_DFLASH_INT8` (1), `EXL3_DFLASH_DRAFT_VOCAB` (1), `EXL3_DFLASH_ZERO_CLONE` (1): W8A16 G128 INT8 quantization of all 33 dense DFlash2 linears (-256 MiB VRAM, 3.8× faster drafter GEMMs), draft-vocab pruned `compute_candidates` (-0.74 ms/step), and zero-clone tap capture;
 - `EXL3_GDN_SPEC_FUSE` (1): enables ROCm Triton `fused_gdn_decode_post_conv_mtp_triton` for FP16 speculative decode (3.1× faster GDN verify);
 - `EXL3_QSA_INDEXER_FUSE` (1), `EXL3_QSA_GATE_FUSE` (1): fuses QSA indexer Q/K RMSNorm + MRoPE + compression + ring update and `mul_sigmoid` output gate;
@@ -124,7 +134,13 @@ Qwen4 switches (defaults in parentheses):
 - `EXL3_MRF_MAX` (16), `EXL3_MRF_HETERO` (1): extends `exl3_gemv_mr_fused` up to `M=16` and merges unequal-width groups sharing `K` into one flat-block launch;
 - `EXL3_QSA_LOGITS_BUFFER` (1): eager QSA indexer prefill writes its fp32 logits into one persistent buffer
   (`max_num_batched_tokens x max_model_len / 4`, at most 128 MiB) instead of a new allocation per step, which kept
-  growing the allocator's reserved memory at long context;
+  growing the allocator's reserved memory at long context; `EXL3_QSA_LOGITS_MIB` (unset: vLLM's 128) lowers vLLM's
+  per-call chunk limit and with it this buffer (the serve script sets 32: -96 MiB, prefill speed unchanged);
+- `EXL3_QSA_SHARED_TOPK` (1): the target model's QSA layers share one top-k index buffer (8 MiB each at 1,024
+  tokens); each layer writes it and reads it back within its own forward. The MTP layer keeps its own;
+- `EXL3_QSA_SCORE_NOSPEC` (1): compile vLLM's QSA scoring kernel once, without Triton's integer specialization of
+  its row, column and request counts and logits stride. Each specialization was a separate compile mid-serving
+  (225 variants accumulated in the Triton cache) with its own register spill size (360-484 bytes per lane);
 - `EXL3_OCTAVE_TABLES` (1): with an Octave KV cache, size the QSA layers' fp16 exact-window tables by
   `max_num_seqs` (2,048 + 256 entries at one sequence instead of 16,384 + 2,048; -302 MiB peak) instead of
   upstream's 256-sequence size; `EXL3_OCTAVE_WINDOW_ENTRIES` / `EXL3_OCTAVE_SINK_ENTRIES` (powers of two) set

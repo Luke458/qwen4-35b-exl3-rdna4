@@ -2,11 +2,14 @@
 # Serve Qwen4-35B-A3B (EXL3, Mia-AiLab 16 GB quant rev 550992c5 + Qwen's 2026-12-07 MTP head, see README step 2)
 # with vLLM main and the exl3rocm plugin on a 16 GB gfx1201 card.
 #
-#   ./serve-qwen4.sh                  = 256k-host: 256k context, text, attention K/V in 2 GiB of pinned host RAM
-#                                       (vLLM HiSparse), prefix caching (fast follow-up turns)        [default]
+#   ./serve-qwen4.sh                  = vision-mtp2-128k-host: 127k context, images, MTP-2 (~167 tok/s served),
+#                                       attention K/V in 2 GiB of pinned host RAM (vLLM HiSparse), prefix caching
+#                                       (fast follow-up turns), vision tower streamed from host RAM     [default]
+#   ./serve-qwen4.sh vision-mtp2-256k-host   the same at 253k context (desktop VRAM <= ~1,050 MiB)
+#   ./serve-qwen4.sh 256k-host        256k context, text, no MTP, K/V in host RAM (~106 tok/s served, more headroom)
 #   ./serve-qwen4.sh mtp3-64k         64k context, MTP-3 (~209 tok/s overall, 255 code / 269 math)    [fastest all-round]
 #   ./serve-qwen4.sh mtp2-64k         64k context, MTP-2 (~208 tok/s overall, lowest step latency 11.2 ms)
-#   ./serve-qwen4.sh mtp3-128k-host   128k context, MTP-3, K/V in host RAM, prefix caching
+#   ./serve-qwen4.sh mtp2-128k-host   127k context, text, MTP-2, K/V in host RAM, prefix caching
 #   ./serve-qwen4.sh dflash2-16k      16k context, DFlash2 N=5 INT8 drafter (~199 tok/s overall, 276 code / 298 math)
 #   ./serve-qwen4.sh dflash2-n7-16k   16k context, DFlash2 N=7 INT8 drafter (~174 tok/s overall, 260 code / 288 math)
 #   ./serve-qwen4.sh mtp4-32k         32k context, MTP-4 (~200 tok/s overall, 3.0 tok/step)
@@ -44,26 +47,35 @@ HERE=$(dirname "$(realpath "$0")")
 #       vision            = vision tower loaded on GPU (EXL3_TEXT_ONLY=0, images capped at 1 MP)
 #       visioncpu         = vision tower on CPU in fp32 (EXL3_VISION_CPU=1)
 #       hostN             = text + QSA main K/V in N GiB pinned host RAM (vLLM HiSparse) + prefix caching
-#       mtp1hostN / mtp3hostN = MTP-1 / MTP-3 + HiSparse hostN + prefix caching
+#       mtp1hostN / mtp2hostN = MTP-1 / MTP-2 + HiSparse hostN + prefix caching (MTP-3 and up do not fit
+#                           HiSparse's residency resolver in 64 KiB of LDS; MTP-2 needs HISPARSE_MTP2 below)
 #       duohostN          = hostN with two sequences at once (--max-num-seqs 2), graphs for [1, 2]
 #       visionstreamhostN = hostN with vision tower streamed from pinned host RAM (EXL3_VISION_STREAM=1)
+#       visionmtp2hostN   = visionstreamhostN + MTP-2 (graphs for [1, 3])
 #
 # "server peak" is the server's own VRAM (card peak minus desktop baseline) under a near-full prompt or
-# --bench-mtp 512 stress run (2026-12-08, patches 0001-0010 + INT8 HC + fused multi-token MoE):
+# --bench-mtp 512 stress run (2026-12-08, patches 0001-0010 + INT8 HC + fused multi-token MoE). Profiles not
+# re-measured on 2026-12-09 now peak lower than listed (INT8 HC built without fp16 holes, shared QSA top-k buffer,
+# one QSA scoring kernel, 4 MiB hipBLASLt workspace, 32 MiB QSA logits buffer: -230 MiB at 64k vision + MTP-2).
+#   vision-mtp2-128k-host 14,602 MiB  128k needle 5/5 + 2 cached follow-ups (1.4-1.7 s), 1 MP images, sampled
+#                         and greedy requests, 2026-12-09 server; fdinfo 14,543; 166.5 tok/s median served decode
+#   vision-mtp2-256k-host 14,842 MiB  258k needle 5/5 (180 s prefill) + cached follow-up; fdinfo 14,759; 167.6 tok/s
+#   mtp2-128k-host        14,604 MiB  128k needle 5/5 + cached follow-up; 155.8 tok/s median served decode
 #   64k             ~14,270 MiB  (129.3 tok/s offline; -160 MiB vs pre-INT8-HC 14,431 MiB)
 #   256k-host       ~14,430 MiB  250k prompt + 2 cached follow-ups, 2 GiB pinned host KV
 #   mtp2-64k         14,860 MiB  208.1 tok/s offline (11.24 ms/step; 239 code / 245 math)
 #   mtp3-64k         14,861 MiB  208.7 tok/s offline (12.92 ms/step; 255 code / 269 math)
 #   mtp4-32k         14,948 MiB  199.8 tok/s offline (14.93 ms/step; 246 code / 256 math)
-#   mtp3-128k-host  ~14,950 MiB  128k HiSparse + prefix caching + MTP-3
 #   dflash2-16k      14,645 MiB  198.7 tok/s offline (14.74 ms/step; 276 code / 298 math; 12.37 GiB weights)
 #   dflash2-n7-16k   14,857 MiB  174.1 tok/s offline (17.59 ms/step; 260 code / 288 math; 12.37 GiB weights)
 # The headroom check allows the desktop 15,900 MiB minus the peak (card total 16,304 MiB).
 PROFILES=(
+  "vision-mtp2-128k-host | 130048 |  629145600 | 14610 | octave_k3v4 | 0 | visionmtp2host2"
+  "vision-mtp2-256k-host | 259072 |  754974720 | 14850 | octave_k3v4 | 0 | visionmtp2host2"
   "256k-host        | 262144 |  566231040 | 14430 | octave_k3v4 | 0 | host2"
   "mtp3-64k         |  65536 |  629145600 | 14861 | octave_k3v4 | 0 | mtp3"
   "mtp2-64k         |  65536 |  629145600 | 14860 | octave_k3v4 | 0 | mtp2"
-  "mtp3-128k-host   | 131072 |  461373440 | 14950 | octave_k3v4 | 0 | mtp3host2"
+  "mtp2-128k-host   | 130048 |  629145600 | 14610 | octave_k3v4 | 0 | mtp2host2"
   "dflash2-16k      |  16384 |  680000000 | 14645 | octave_k3v4 | 0 | dflash5"
   "dflash2-n7-16k   |  16384 |  870000000 | 14857 | octave_k3v4 | 0 | dflash7"
   "mtp4-32k         |  32768 |  680000000 | 14948 | octave_k3v4 | 0 | mtp4"
@@ -79,7 +91,9 @@ PROFILES=(
   "vision-128k      | 131072 |  943718400 | 14830 | octave_k3v4 | 0 | visioncpu"
   "fp8-48k          |  49152 |  704643072 | 14385 | fp8         | 0 | text"
 )
-DEFAULT_PROFILE=256k-host
+# 127k, not 253k: the plugin sizes --max-model-len so one full request fits the KV pool, and 128k leaves the
+# desktop ~1.3 GiB (253k: ~1.05 GiB)
+DEFAULT_PROFILE=vision-mtp2-128k-host
 VRAM_LIMIT_MIB=15900
 CAPTURE_1='{"cudagraph_capture_sizes":[1]}'
 CAPTURE_12='{"cudagraph_capture_sizes":[1,2]}'
@@ -92,6 +106,10 @@ MTP_1='{"method":"mtp","num_speculative_tokens":1}'
 MTP_2='{"method":"mtp","num_speculative_tokens":2}'
 MTP_3='{"method":"mtp","num_speculative_tokens":3}'
 MTP_4='{"method":"mtp","num_speculative_tokens":4}'
+# HiSparse with MTP-2: the residency resolver keeps 2 x (query rows x 2,051 selected + 1) words per request in
+# LDS; at 3 query rows that fits 64 KiB only with the hot-row ring at <= 6,153 rows (63,882 bytes; the default
+# 10,255 does not fit). MTP-3 (4 rows) does not fit at any ring size.
+HISPARSE_MTP2='{"hisparse_config":{"device_buffer_size":6153}}'
 DFLASH_DIR=${DFLASH_DIR:-$HOME/models/qwen4-35b-a3b-dflash2}
 # Common to every profile (measured working set, experiments/0030-vllm-main):
 #   one sequence; 1,024-token prefill chunks; no prefix caching except in the host modes (PREFIX_ARGS).
@@ -110,18 +128,22 @@ export EXL3_EXPANDABLE_SEGMENTS=0
 # ROCr reserves ~140 MiB of scratch per queue; a 32 MiB cap saves ~110 MiB at no measured speed cost
 # (0 saves ~150 MiB but cut decode to 59-69 tok/s)
 export HSA_SCRATCH_SINGLE_LIMIT=${HSA_SCRATCH_SINGLE_LIMIT:-33554432}
+# torch gives hipBLASLt a 76 MiB workspace per stream that runs a GEMM; 4 MiB measured no prefill cost
+export HIPBLASLT_WORKSPACE_SIZE=${HIPBLASLT_WORKSPACE_SIZE:-4096}
+# QSA prefill scoring logits buffer (vLLM chunks rows to fit it): 32 MiB instead of 128, prefill speed unchanged
+export EXL3_QSA_LOGITS_MIB=${EXL3_QSA_LOGITS_MIB:-32}
 SERVED_NAME=qwen4-35b-a3b
 # ------------------------------------------------------------------------------------------------------------
 
 trim() { local s=$1; s=${s#"${s%%[![:space:]]*}"}; echo "${s%"${s##*[![:space:]]}"}"; }
 list_profiles() {
-  printf '%-17s %8s %12s %12s %9s %10s  %-17s %s\n' profile context "KV dtype" "KV pool MiB" "peak MiB" \
+  printf '%-22s %8s %12s %12s %9s %10s  %-17s %s\n' profile context "KV dtype" "KV pool MiB" "peak MiB" \
     "desktop" mode EXL3_HC_EXL3
   local line name ctx kv peak dtype hc mode
   for line in "${PROFILES[@]}"; do
     IFS='|' read -r name ctx kv peak dtype hc mode <<< "$line"
     peak=$(trim "$peak")
-    printf '%-17s %8s %12s %12s %9s %10s  %-17s %s\n' "$(trim "$name")" "$(trim "$ctx")" "$(trim "$dtype")" \
+    printf '%-22s %8s %12s %12s %9s %10s  %-17s %s\n' "$(trim "$name")" "$(trim "$ctx")" "$(trim "$dtype")" \
       "$(( $(trim "$kv") / 1048576 ))" "$peak" "<=$(( VRAM_LIMIT_MIB - peak ))" "$(trim "$mode")" "$(trim "$hc")"
   done
   echo "desktop: VRAM other apps may use (MiB) while the server is at its peak, keeping the card under ${VRAM_LIMIT_MIB} MiB"
@@ -130,7 +152,7 @@ list_profiles() {
 PROFILE=${1:-$DEFAULT_PROFILE}
 [ $# -gt 0 ] && shift
 case "$PROFILE" in
-  -h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   --list) list_profiles; exit 0 ;;
 esac
 CTX='' KV_BYTES='' PEAK='' KV_DTYPE='' HC='' MODE=''
@@ -159,14 +181,18 @@ case "$MODE" in
     MODE_ARGS=(--language-model-only --speculative-config "$DFLASH_CFG" --compilation-config "$CAP_CFG") ;;
   vision) export EXL3_TEXT_ONLY=0; MODE_ARGS=(--compilation-config "$CAPTURE_1") ;;
   visioncpu) export EXL3_TEXT_ONLY=0 EXL3_VISION_CPU=1; MODE_ARGS=(--compilation-config "$CAPTURE_1") ;;
-  host[0-9]*|mtp1host[0-9]*|mtp3host[0-9]*|duohost[0-9]*|visioncpuhost[0-9]*|visionstreamhost[0-9]*)  # QSA main K/V in a pinned host pool of N GiB (HiSparse)
+  host[0-9]*|mtp1host[0-9]*|mtp2host[0-9]*|duohost[0-9]*|visioncpuhost[0-9]*|visionstreamhost[0-9]*|visionmtp2host[0-9]*)  # QSA main K/V in a pinned host pool of N GiB (HiSparse)
     HOST_GIB=${MODE##*host}
     case "$MODE" in
       mtp1*) export EXL3_TEXT_ONLY=1
         SPEC_ARGS=(--language-model-only --speculative-config "$MTP_1" --compilation-config "$CAPTURE_12")
         PREFIX_ARGS=(--enable-prefix-caching) ;;
-      mtp3*) export EXL3_TEXT_ONLY=1
-        SPEC_ARGS=(--language-model-only --speculative-config "$MTP_3" --compilation-config "$CAPTURE_14")
+      mtp2*) export EXL3_TEXT_ONLY=1
+        SPEC_ARGS=(--language-model-only --speculative-config "$MTP_2" --compilation-config "$CAPTURE_13"
+          --attention-config "$HISPARSE_MTP2")
+        PREFIX_ARGS=(--enable-prefix-caching) ;;
+      visionmtp2*) export EXL3_TEXT_ONLY=0 EXL3_VISION_STREAM=1
+        SPEC_ARGS=(--speculative-config "$MTP_2" --compilation-config "$CAPTURE_13" --attention-config "$HISPARSE_MTP2")
         PREFIX_ARGS=(--enable-prefix-caching) ;;
       duo*) export EXL3_TEXT_ONLY=1
         SPEC_ARGS=(--language-model-only --max-num-seqs 2 --compilation-config "$CAPTURE_12")
