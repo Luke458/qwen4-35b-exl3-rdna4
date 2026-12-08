@@ -1,0 +1,261 @@
+diff --git a/exllamav3/exllamav3_ext/bindings.cpp b/exllamav3/exllamav3_ext/bindings.cpp
+index e8585cf..9ccd00d 100644
+--- a/exllamav3/exllamav3_ext/bindings.cpp
++++ b/exllamav3/exllamav3_ext/bindings.cpp
+@@ -25,6 +25,7 @@
+ #include "quant/exl3_gemv.cuh"
+ #ifdef USE_ROCM
+ #include "quant/exl3_gemv_mr.cuh"
++#include "quant/exl3_gemv_groups.cuh"
+ #endif
+ #include "quant/exl3_gemv_int8.cuh"
+ #include "cpu/moe_mul1.h"
+@@ -157,6 +158,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+     m.def("had_r_128_batch", &had_r_128_batch, "had_r_128_batch");
+     m.def("exl3_gemm", &exl3_gemm, "exl3_gemm");
+     m.def("exl3_gemv", &exl3_gemv, "exl3_gemv");
++#ifdef USE_ROCM
++    m.def("exl3_gemv_groups_supported", &exl3_gemv_groups_supported, "exl3_gemv_groups_supported");
++    m.def("exl3_gemv_groups", &exl3_gemv_groups, "exl3_gemv_groups");
++#endif
+ #ifdef USE_ROCM
+     m.def("exl3_gemv_mr", &exl3_gemv_mr, "exl3_gemv_mr");
+     m.def("exl3_gemv_mr_supported", &exl3_gemv_mr_supported, "exl3_gemv_mr_supported");
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemv_groups.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemv_groups.cuh
+new file mode 100644
+index 0000000..8c92536
+--- /dev/null
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemv_groups.cuh
+@@ -0,0 +1,26 @@
++#pragma once
++
++#include <ATen/Tensor.h>
++#include <vector>
++
++// patch 0010: one-token GEMV over a module made of several EXL3 matrices that share the input and K but may differ
++// in width (Qwen4 GDN in_proj_qkv + in_proj_z, attention q + k + v), in one launch. Each output column is bitwise
++// what exl3_gemm (m = 1, split-K with both Hadamards fused) gives for its matrix alone. Returns false (and launches
++// nothing) for calls it does not take.
++
++bool exl3_gemv_groups_supported(int k, const std::vector<int64_t>& widths, int K, bool mcg, bool mul1);
++
++// A [1, k] fp16; C [1, sum(widths)] fp16, groups written side by side; counters int32 >= sum(widths) / 128, zero at
++// first use (each launch leaves them zero again).
++bool exl3_gemv_groups
++(
++    const at::Tensor& A,
++    const std::vector<at::Tensor>& B,
++    const std::vector<at::Tensor>& suh,
++    const std::vector<at::Tensor>& svh,
++    at::Tensor& C,
++    int K,
++    bool mcg,
++    bool mul1,
++    at::Tensor& counters
++);
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_groups_rdna.hip b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_groups_rdna.hip
+new file mode 100644
+index 0000000..7aa1241
+--- /dev/null
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_groups_rdna.hip
+@@ -0,0 +1,200 @@
++// =============================================================================
++// patch 0010: one-token GEMV over several EXL3 matrices sharing the input (mixed widths), one launch
++// =============================================================================
++//
++// A fused vLLM module made of several checkpoint tensors with their own suh / svh but the same K and input width
++// (Qwen4 GDN in_proj_qkv [8192] + in_proj_z [4096]; attention q [8192] + k [512] + v [512]) ran one exl3_gemm per
++// tensor at decode: one launch each, each with its own ramp-up and tail. Here one 1-D grid covers every 16-column
++// tile of every matrix; block b finds its matrix from the tile offsets (uniform), rotates the input with that
++// matrix's suh into LDS, runs the split-K dot and stores; the block completing a 128-column group applies the
++// output rotation (completion counters, one per group of the concatenated output).
++//
++// Bit-exactness contract: each column is bitwise what exl3_gemm (m = 1) gives for its matrix alone: the same
++// exl3_had_in_batched rotation, the same exl3_gemv_dot_tile_splitk<bits, cb, 4, true> (exl3_gemv_splitk_warps
++// picks 4 waves for every width when k <= 2048, which is all this takes), the same __float2half store and the same
++// 1-warp output rotation. The grid is 1-D, so the Hadamard helpers' blockIdx.y scale offset is 0 as there.
++
++#include <cuda_fp16.h>
++#include <c10/cuda/CUDAGuard.h>
++#include <ATen/cuda/CUDAContext.h>
++#include "../../util.h"
++#include "../../util.cuh"
++#include "exl3_gemv_kernel_rdna.hip.h"
++#include "../../quant/exl3_gemv_groups.cuh"
++
++bool exl3_gemv_lds_core();
++bool exl3_gemv_splitk_enabled();
++int exl3_gemv_splitk_warps(int k_tiles, int n_tiles, int bszm);
++
++#define EXL3_GG_WARPS 4
++#define EXL3_GG_MAX 8
++
++struct Exl3GemvGroupsArgs
++{
++    const half* A;
++    const uint16_t* B[EXL3_GG_MAX];
++    const half* suh[EXL3_GG_MAX];
++    const half* svh[EXL3_GG_MAX];
++    int tile0[EXL3_GG_MAX + 1];     // first tile of each matrix in the concatenated output; tile0[G] = total
++    half* C;                        // [sum widths]
++    int* counters;                  // one per 128-column group of C
++    int G;
++    int size_k;
++};
++
++template <int bits, int cb>
++__global__
++__launch_bounds__(EXL3_GG_WARPS * 32)
++__attribute__((amdgpu_flat_work_group_size(EXL3_GG_WARPS * 32, EXL3_GG_WARPS * 32)))
++void exl3_gemv_groups_kernel(const Exl3GemvGroupsArgs p, const bool lds_core)
++{
++    constexpr int WARPS = EXL3_GG_WARPS;
++    const int warp_id = __builtin_amdgcn_readfirstlane(threadIdx.x / 32);
++    const int lane = threadIdx.x % 32;
++    const int b = blockIdx.x;
++    int g = 0;
++    #pragma unroll
++    for (int i = 1; i < EXL3_GG_MAX; ++i)
++        if (i < p.G && b >= p.tile0[i]) g = i;
++    const int tile_n = b - p.tile0[g];
++    const int n_tiles = p.tile0[g + 1] - p.tile0[g];
++    const uint16_t* B = p.B[g];
++    const half* suh = p.suh[g];
++    const half* svh = p.svh[g];
++    half* C = p.C + p.tile0[g] * 16;
++
++    // LDS: [b staging, only with lds_core][sh_red: WARPS * 16 floats][sh_a: size_k halves]
++    extern __shared__ char shared_mem[];
++    constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
++    half* sh_b_dq = (half*) shared_mem;
++    uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS * 16 * SH_STRIDE);
++    float* sh_red = lds_core ? (float*) (sh_b_quant + WARPS * EXL3_GEMV_SH_QUANT_U16) : (float*) shared_mem;
++    half* sh_a = (half*) (sh_red + WARPS * 16);
++    half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
++    uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
++
++    exl3_had_in_batched(p.A, sh_a, suh, p.size_k / 128, p.size_k, warp_id, WARPS, lane);
++    __syncthreads();
++
++    float accum = exl3_gemv_dot_tile_splitk<bits, cb, WARPS, true>
++        (sh_a, B, p.size_k, n_tiles, tile_n, warp_id, lane, my_sh_b, my_sh_b_quant, sh_red, lds_core);
++
++    if (warp_id == 0 && lane < 16)
++        C[tile_n * 16 + lane] = __float2half(accum);
++
++    // output rotation by the block completing each 128-column group (as exl3_gemv_dot_had_kernel_splitk)
++    __syncthreads();
++    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
++    __shared__ int sh_last;
++    int* ctr = p.counters + (b >> 3);      // every matrix starts on a 128-column boundary
++    if (threadIdx.x == 0)
++        sh_last = (atomicAdd(ctr, 1) == 7) ? 1 : 0;
++    __syncthreads();
++    if (sh_last)
++    {
++        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
++        if (threadIdx.x < 32)
++        {
++            const int base = (tile_n >> 3) * 128;
++            had_hf_r_128_inner<false, true>(C + base, C + base, svh + base, 0.088388347648f);
++        }
++        if (threadIdx.x == 0)
++            *ctr = 0;   // self-reset for the next launch / graph replay
++    }
++}
++
++static bool exl3_gg_bits_ok(int K) { return K >= 2 && K <= 8; }
++
++bool exl3_gemv_groups_supported(int k, const std::vector<int64_t>& widths, int K, bool mcg, bool mul1)
++{
++    static const bool on = []() {
++        const char* env = std::getenv("EXL3_GEMV_GROUPS");
++        return !(env && env[0] == '0');
++    }();
++    if (!on || !exl3_gemv_splitk_enabled()) return false;
++    if (!(mcg || mul1) || (mcg && mul1) || !exl3_gg_bits_ok(K)) return false;
++    if (k % 128 || k > 2048) return false;      // <= 128 k-tiles: the m = 1 GEMV's split-K wave count is 4
++    if (widths.size() < 2 || widths.size() > EXL3_GG_MAX) return false;
++    for (int64_t w : widths)
++    {
++        if (w <= 0 || w % 128 || w / 16 > EXL3_GEMV_SPLITK_MAX_TILES) return false;
++        if (exl3_gemv_splitk_warps(k / 16, (int) (w / 16), 1) != EXL3_GG_WARPS) return false;   // env override
++    }
++    return true;
++}
++
++bool exl3_gemv_groups
++(
++    const at::Tensor& A,
++    const std::vector<at::Tensor>& B,
++    const std::vector<at::Tensor>& suh,
++    const std::vector<at::Tensor>& svh,
++    at::Tensor& C,
++    int K,
++    bool mcg,
++    bool mul1,
++    at::Tensor& counters
++)
++{
++    const at::cuda::OptionalCUDAGuard device_guard(A.device());
++    const int G = (int) B.size();
++    TORCH_CHECK((int) suh.size() == G && (int) svh.size() == G, "exl3_gemv_groups: B, suh, svh differ in length");
++    const int size_k = A.size(-1);
++    std::vector<int64_t> widths;
++    for (int g = 0; g < G; ++g) widths.push_back(svh[g].size(0));
++    if (!exl3_gemv_groups_supported(size_k, widths, K, mcg, mul1)) return false;
++    TORCH_CHECK(A.dtype() == at::kHalf && A.is_contiguous() && A.numel() == size_k,
++                "exl3_gemv_groups: A must be one contiguous fp16 row");
++    TORCH_CHECK(C.dtype() == at::kHalf && C.is_contiguous(), "exl3_gemv_groups: C must be contiguous fp16");
++
++    Exl3GemvGroupsArgs p;
++    p.A = (const half*) A.data_ptr();
++    int tiles = 0;
++    for (int g = 0; g < EXL3_GG_MAX; ++g)
++    {
++        p.tile0[g] = tiles;
++        if (g < G)
++        {
++            TORCH_CHECK(B[g].size(0) * 16 == size_k && B[g].size(1) * 16 == widths[g] && B[g].size(2) == 16 * K,
++                        "exl3_gemv_groups: trellis shape does not match k, width and K");
++            p.B[g] = (const uint16_t*) B[g].data_ptr();
++            p.suh[g] = (const half*) suh[g].data_ptr();
++            p.svh[g] = (const half*) svh[g].data_ptr();
++            tiles += (int) (widths[g] / 16);
++        }
++        else
++        {
++            p.B[g] = nullptr;
++            p.suh[g] = nullptr;
++            p.svh[g] = nullptr;
++        }
++    }
++    p.tile0[EXL3_GG_MAX] = tiles;
++    for (int g = G; g < EXL3_GG_MAX; ++g) p.tile0[g] = tiles;
++    TORCH_CHECK(C.numel() >= (int64_t) tiles * 16, "exl3_gemv_groups: C too small");
++    TORCH_CHECK(counters.dtype() == at::kInt && counters.numel() >= tiles / 8, "exl3_gemv_groups: counters too small");
++    p.C = (half*) C.data_ptr();
++    p.counters = (int*) counters.data_ptr();
++    p.G = G;
++    p.size_k = size_k;
++
++    const bool lds_core = exl3_gemv_lds_core();
++    const size_t smem = (lds_core ? exl3_gemv_smem_bytes(EXL3_GG_WARPS) : 0)
++                      + (size_t) EXL3_GG_WARPS * 16 * sizeof(float) + (size_t) size_k * sizeof(half);
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++
++    #define EXL3_GG_LAUNCH(bits_val) \
++        case bits_val: \
++            if (mcg) hipLaunchKernelGGL((exl3_gemv_groups_kernel<bits_val, 1>), dim3(tiles), \
++                                        dim3(EXL3_GG_WARPS * 32), smem, stream, p, lds_core); \
++            else     hipLaunchKernelGGL((exl3_gemv_groups_kernel<bits_val, 2>), dim3(tiles), \
++                                        dim3(EXL3_GG_WARPS * 32), smem, stream, p, lds_core); \
++            return true;
++    switch (K)
++    {
++        EXL3_GG_LAUNCH(2) EXL3_GG_LAUNCH(3) EXL3_GG_LAUNCH(4) EXL3_GG_LAUNCH(5)
++        EXL3_GG_LAUNCH(6) EXL3_GG_LAUNCH(7) EXL3_GG_LAUNCH(8)
++    }
++    #undef EXL3_GG_LAUNCH
++    return false;
++}

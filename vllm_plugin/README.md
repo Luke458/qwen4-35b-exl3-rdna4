@@ -146,6 +146,17 @@ path. `ops.py` uses it for dense linears at 2-8 rows (`EXL3_MR_FUSED=0` switches
 allocated at load time. MTP decode 97 -> 124 tok/s (`mtp1-64k`), two requests 89 -> 139 tok/s combined. An
 extension without it still works.
 
+Patch 0007 (`0007-gemv-decode-pipeline.patch`) makes the decode GEMVs issue their weight decoding faster (16-bit
+codebook hash in scheduled inline asm, `ubfe` bitfields, software-pipelined weight loads, DPP Hadamard shuffles),
+bitwise equal to the build without it: plain decode 99 -> 102 tok/s offline, MTP with 2 drafts 138 -> 155.
+
+Patch 0009 (`0009-moe-shared-fused.patch`) adds `exl3_moe_shared_mgemv`: at one token, `moe_decode.py` runs the
+shared expert as extra slots of the routed expert launches (gate/up in one, SiLU-mul + down in another), 4 kernels
+per MoE layer instead of 8, bitwise equal (`EXL3_MOE_SHARED_FUSED=0` switches it off). Patch 0010
+(`0010-gemv-groups.patch`) adds `exl3_gemv_groups`: `ops.py` runs a one-token module of several matrices with mixed
+widths (GDN in_proj_qkv + in_proj_z, attention q + k + v) in one launch, bitwise equal (`EXL3_GEMV_GROUPS=0`).
+Together 102 -> 115.5 tok/s plain offline. An extension without them still works.
+
 The kernel extension must include `patches/exl3-fork/0004-block-reduce-broadcast-lane0.patch`: without it the
 gated shared-expert merge is wrong on AMD and MoE outputs are 20-40% off (see `docs/QWEN4.md`, finding 1).
 

@@ -42,6 +42,22 @@ _MRF_ON = os.environ.get("EXL3_MR_FUSED", "1") != "0"
 _mr_counters: dict = {}
 
 
+# one-token modules of several matrices sharing K but not width (GDN in_proj_qkv + in_proj_z, attention q + k + v):
+# one launch for all groups (fork patch 0010), each column bitwise as the per-group exl3_gemm. EXL3_GEMV_GROUPS=0
+# restores one launch per group.
+_GG_ON = os.environ.get("EXL3_GEMV_GROUPS", "1") != "0"
+_gg_ok: dict = {}
+
+
+def _gemv_groups_ok(E, k, widths, K, mcg, mul1):
+    key = (k, tuple(widths), tuple(K), mcg, mul1)
+    ok = _gg_ok.get(key)
+    if ok is None:
+        ok = _gg_ok[key] = (_GG_ON and hasattr(E, "exl3_gemv_groups") and len(set(K)) == 1
+                            and E.exl3_gemv_groups_supported(k, list(widths), K[0], mcg, mul1))
+    return ok
+
+
 def _has_mrf(E):
     return _MRF_ON and hasattr(E, "exl3_gemv_mr_fused")
 
@@ -170,6 +186,9 @@ def exl3_linear_groups(x: torch.Tensor, trellis: list[torch.Tensor], suh: list[t
                      None, None, K[0], -1, mcg, mul1, -1, -1, 0, 1, None, None)
         return y.view(*x.shape[:-1], ng * widths[0])
     y = torch.empty((M, sum(widths)), dtype=torch.float16, device=x.device)
+    if M == 1 and _gemv_groups_ok(E, k, widths, K, mcg, mul1):
+        E.exl3_gemv_groups(x2, list(trellis), list(suh), list(svh), y, K[0], mcg, mul1, reserve_mr_counters(x.device))
+        return y.view(*x.shape[:-1], sum(widths))
     if M == 1:
         # a column slice of a single row is contiguous: write each group in place
         xh = torch.empty_like(x2)

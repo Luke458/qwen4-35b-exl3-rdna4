@@ -786,6 +786,75 @@ not use it). Same outputs and acceptance; server peaks within 130 MiB of the ear
 still offline (136 tok/s) but need more K/V for the draft slots than the 64k profiles leave; the MTP profiles keep
 one draft for now.
 
+## Decode issue rate and fewer launches (fork patches 0007, 0009, 0010)
+
+After patch 0006 a plain decode step ran 1,210 kernels in 8.5 ms of GPU time (9.8 ms per token at ~101 tok/s,
+64k profile trace), while the weight bytes need ~3.6 ms at 600 GB/s. Three patches, each bitwise equal to the
+build before it, take it to 115.5 tok/s offline:
+
+| setup (offline, 32k, 6 prompts x 512 tokens) | patches 0001-0006 | + 0007 | + 0009 | + 0010 |
+|---|---:|---:|---:|---:|
+| plain | 98.9 | 102.1 | 109.3-110.0 | **115.5** |
+| MTP, 2 drafts | 137.8 | 155.4 | 155.3 | **155.3** |
+
+Draft and acceptance counts are identical in every column (1,350 drafts, 1,016 / 707 accepted per position).
+MTP gains less because its verify steps (3 tokens) take the multi-row path, which 0009 and 0010 do not change.
+
+Server (`serve-qwen4.sh`, `bench_client.py` median, same requests as for patch 0006), before -> after:
+`64k` 99.3 -> **116.2** tok/s, `256k-host` 90.5 -> **105.7**, `mtp1-64k` 123.6 -> **132.7**, `mtp1-128k-host`
+115.3 -> **126.9**, `2x64k-host` 139.5 -> **150.5-151.1** combined in 4 of 6 runs (119-121 in the other two, the
+first two of the new build; the old build gave 138.8-139.6 in 5 of 5). Same greedy outputs; the servers' smoke-test
+peaks are between 112 MiB lower and 15 MiB higher than before.
+
+**Patch 0007** (`0007-gemv-decode-pipeline.patch`): the EXL3 GEMVs are limited by instruction issue on gfx1201,
+not by memory: decoding a weight (the codebook hash, the bitfield extraction) costs more VALU cycles than the
+memory system needs to deliver its bits. The patch issues the same arithmetic faster:
+- the mcg codebook hash for 8 weights at a time in 16-bit multiply-adds (`v_mad_u32_u16`, `v_mad_u16`,
+  `v_bfi_b32`, all full rate) instead of the quarter-rate 32-bit multiply, as inline asm that keeps dependent
+  instructions at least 4 issue slots apart: a VALU op reading the result of the op just before it runs at
+  quarter rate, and the compiler inserts no `s_delay_alu` around inline asm (measured; one asm statement per
+  instruction made the GEMVs 25% slower);
+- bitfield windows with `v_bfe_u32` (`__builtin_amdgcn_ubfe`) instead of shift and mask;
+- software-pipelined weight loads in the dot loop: the trellis words of the next group of tiles are in flight
+  while the current group decodes;
+- DPP lane permutes for the Hadamard butterflies;
+- the expert and multi-row GEMVs' input rotations issue 4 chunks' loads before transforming any.
+
+Per call, cache-hot: q_proj 27.8 -> 21.9 us, GDN in_proj_qkv 27.6 -> 21.8, o_proj 19 -> 16; one MoE layer (graph
+replay) 57.5 -> 47 us. lm_head went 625 -> 634 us (+1.4%, not understood). Bitwise checks: the dense GEMV shapes of
+`bench_gemv.py` (11), MoE layers 0 and 30 (`bench_moe.py`), the multi-row GEMV (`test_mr_fused.py`, 37).
+
+**Patch 0009** (`0009-moe-shared-fused.patch`, `EXL3_MOE_SHARED_FUSED`): at one token a MoE layer ran 8 kernels
+besides the router GEMM: shared gate/up, shared SiLU-mul (vLLM's), shared down, route, routed gate/up, routed
+SiLU-mul, routed down, combine. `exl3_moe_shared_mgemv` makes the shared expert's gate and up two more slots of
+the routed gate/up launch and its down a ninth slot of the routed down launch, whose blocks compute their
+slot's SiLU-mul while loading the input rotation. Each slot keeps its own bit width (2/3-bit routed, 6-bit
+shared), output type (fp32 routed down, fp16 shared) and activation formula (exllamav3's half2 SiLU for the
+routed slots, vLLM's float SiLU rounded to half for the shared one), so every value is bitwise that of the old
+sequence: 40 layers x 32 inputs, the block output and every intermediate (`test_moe_shared.py`). One layer's
+graph time went 64.1 -> 46.0 us (mean of 40), four kernels fewer. A side effect: the routed gate/up launch had
+512 blocks of 128 threads, and on gfx1201 a launch of 65,536 threads, or a few blocks fewer, cannot finish in
+under ~16.5 us even when every block exits at once (any block size or grid shape, eager or graph; 508 or 513
+blocks of 128 take ~2.7 us; longer kernels are unaffected). With the shared slots it has 576 blocks. Only
+one-token steps use it; MTP verify and two-sequence steps keep the previous path. The plugin side is
+`moe_decode._SharedFused`.
+
+**Patch 0010** (`0010-gemv-groups.patch`, `EXL3_GEMV_GROUPS`): a vLLM module made of several checkpoint tensors
+that share the input and bit width but not the width (GDN `in_proj_qkv` 8192 + `in_proj_z` 4096, attention
+q 8192 + k 512 + v 512) ran one GEMV launch per tensor at one token, each with its own ramp-up and tail.
+`exl3_gemv_groups` covers every 16-column tile of every tensor with one 1-D grid: each block rotates the input
+with its tensor's scales, runs the same split-K dot and the block completing a 128-column group applies the
+output rotation. Each column is bitwise that of the per-tensor GEMV (`test_gemv_groups.py`: 240 GDN and 80
+attention cases). With the weights cold, per layer: GDN 46.3 -> 35.9 us (407 -> 525 GB/s), attention q/k/v
+48.1 -> 28.6 us. The plugin side is a branch in `ops.exl3_linear_groups`.
+
+Patch numbering: 0008 (a streaming multi-row GEMV and expert deduplication for multi-token steps) is still in
+`patches/exl3-fork-experimental/`, rebased onto 0007; it applies before or after 0009 and 0010.
+
+What is left in a plain step (~1,000 kernels): the dense 6-bit GEMVs run at 330-525 GB/s in the model (lm_head,
+long enough to hide ramp-up and tail, at 618), the routed expert GEMVs at ~270 GB/s, and the hyper-connection
+mixing (fp16 down projections and the up-mix kernel) takes ~1.8 ms.
+
 ## Open issues
 
 - **Octave quality.** Measured as KL against fp16 KV ([Octave KV cache](#octave-kv-cache)): about 1.6x fp8's, 97.0%
