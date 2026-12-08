@@ -34,6 +34,7 @@ logger = init_logger("vllm.exl3rocm")
 
 ENV = "EXL3_MOE_DECODE"
 SHARED_ENV = "EXL3_MOE_SHARED_FUSED"
+DEDUP_SHARED_ENV = "EXL3_MOE_DEDUP_SHARED"
 
 _sf_buffers: dict = {}
 
@@ -91,9 +92,66 @@ class _SharedFused:
             # left zero by every launch
             _sf_buffers[key] = (torch.empty((2, ex.I), dtype=torch.float16, device=dev),
                                 torch.empty((1, ex.H), dtype=torch.float16, device=dev),
-                                torch.zeros(4096, dtype=torch.int32, device=dev))
-        self.sh_gu, self.sh_out, self.counters = _sf_buffers[key]
+                                torch.zeros(4096, dtype=torch.int32, device=dev),
+                                torch.empty((16, ex.I), dtype=torch.float16, device=dev),
+                                torch.empty((8, ex.H), dtype=torch.float16, device=dev))
+        self.sh_gu, self.sh_out, self.counters, self.sh_gu_mr, self.sh_out_mr = _sf_buffers[key]
         assert (2 + 2 * ex.top_k) * (ex.I // 128) <= 4096 and (1 + ex.top_k) * (ex.H // 128) <= 4096
+        self.has_dedup_shared = (
+            os.environ.get(DEDUP_SHARED_ENV, "1") != "0"
+            and hasattr(E, "exl3_mgemv_dedup_shared")
+            and hasattr(E, "exl3_mgemv_dedup_shared_supported")
+            and E.exl3_mgemv_dedup_shared_supported(ex.H, ex.I, ex.K_gate, self.K_gu, True, False)
+            and E.exl3_mgemv_dedup_shared_supported(ex.I, ex.H, ex.K_down, self.K_d, True, False)
+        )
+        if self.has_dedup_shared:
+            logger.info_once("exl3rocm: %s=1: multi-token MoE (T=2..8) fuses shared+routed dedup + Hadamards + SiLU",
+                             DEDUP_SHARED_ENV)
+
+    def can_mr(self, ex, T: int) -> bool:
+        S = T * ex.top_k
+        return (self.has_dedup_shared and 2 <= T <= 8 and ex._can_dedup(T)
+                and (2 + 2 * S) * (ex.I // 128) <= self.counters.numel()
+                and (1 + S) * (ex.H // 128) <= self.counters.numel())
+
+    def forward_mr(self, ex, x, logits, gate_w):
+        from .moe_ops import _triton_kernels, triton_cdiv
+        T, H, I, k = x.shape[0], ex.H, ex.I, ex.top_k
+        S = T * k
+        if x.dtype != torch.float16:
+            x = x.to(torch.float16)
+        x = x.contiguous()
+        ws = ex.ws
+        w = ws.w[:T].view(T, k)
+        lg = logits if logits.is_contiguous() else logits.contiguous()
+        u_exp, u_cnt = ws.u_exp[:S], ws.u_cnt[:S]
+        u_slot = ws.u_slot[:S * T].view(S, T)
+        s_pad = max(16, 1 << (S - 1).bit_length())
+        tk = _triton_kernels()
+        tk[5][(1,)](lg, w, ws.idx, u_exp, u_cnt, u_slot,
+                    T_CONST=T, E=ex.E, TOPK=k, S_PAD=s_pad, WRITE_IDX=False, num_warps=4)
+        gu = ws.gu[:2 * S].view(2 * S, I)
+        sh_gu = self.sh_gu_mr[:2 * T].view(2, T, I)
+        ok = self.E.exl3_mgemv_dedup_shared(
+            x, x, u_exp, u_cnt, u_slot,
+            ex.ptr_gu[0], ex.ptr_gu[1], ex.ptr_gu[2],
+            *self.gu_ptrs, gu, sh_gu, self.counters,
+            T, k, ex.E, ex.K_gate, self.K_gu, True, False, False, 0.0)
+        d = ws.d[:S].view(S, H)
+        sh_out = self.sh_out_mr[:T]
+        pd = ex.ptr["down"]
+        ok = ok and self.E.exl3_mgemv_dedup_shared(
+            gu, sh_gu, u_exp, u_cnt, u_slot,
+            pd[0], pd[1], pd[2],
+            *self.dn_ptrs, d, sh_out, self.counters,
+            T, k, 0, ex.K_down, self.K_d, True, False, True, ex.act_limit)
+        assert ok, "exl3rocm: fused dedup shared-expert MoE launch declined a checked shape"
+        out = torch.empty((T, H), dtype=torch.float16, device=x.device)
+        BLOCK = 256
+        tk[3][(T, triton_cdiv(H, BLOCK))](
+            d, w, out, sh_out, x, gate_w, H, out.stride(0), sh_out.stride(0), x.stride(0),
+            K=k, BLOCK=BLOCK, HP=1 << (H - 1).bit_length())
+        return out
 
     def __call__(self, ex, x, logits, gate_w):
         from .moe_ops import _triton_kernels, triton_cdiv
@@ -186,8 +244,11 @@ def install():
         x = hidden_states
         runner = self.experts
         logits, _ = runner.gate(x)
-        if sf is not None and T == 1:
-            return sf(ex, x, logits, self.shared_expert.expert_gate.weight)
+        if sf is not None:
+            if T == 1:
+                return sf(ex, x, logits, self.shared_expert.expert_gate.weight)
+            if sf.can_mr(ex, T):
+                return sf.forward_mr(ex, x, logits, self.shared_expert.expert_gate.weight)
         se = self.shared_expert
         gu, _ = se.gate_up_proj(x)
         shared, _ = se.down_proj(se.act_fn(gu))

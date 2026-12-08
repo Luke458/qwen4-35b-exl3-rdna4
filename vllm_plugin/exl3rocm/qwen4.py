@@ -101,12 +101,16 @@ def make_hc_transform(keep_down: bool, keep_up: bool):
 
 @torch.library.custom_op("exl3rocm::linear_dense_tail", mutates_args=())
 def linear_dense_tail(x: torch.Tensor, trellis: torch.Tensor, suh: torch.Tensor, svh: torch.Tensor,
-                      K: int, mcg: bool, mul1: bool, tail: torch.Tensor) -> torch.Tensor:
+                      K: int, mcg: bool, mul1: bool, tail: torch.Tensor, active_tail: int = -1) -> torch.Tensor:
     """[EXL3 group | dense rows] as one merged linear: y[:, :n] = exl3(x), y[:, n:] = x @ tail.T.
-    Opaque so traced code never concatenates (see ops.exl3_linear_groups). Graph-safe at M=1."""
-    from .ops import exl3_linear, ext
+    Opaque so traced code never concatenates (see ops.exl3_linear_groups). Graph-safe at decode/verify.
+    `active_tail` (when >= 0) is the number of non-zero leading tail rows; remaining rows are zero-padded
+    without reading them from DRAM (Qwen4's HC down+inject has 4 inject rows + 12 zero-pad rows)."""
+    from .ops import MRF_MAX, MR_MAX, ROWWISE_MAX, _has_mr, _has_mrf, exl3_linear, ext, reserve_mr_counters
+    E = ext()
     k = x.shape[-1]
     n, t = svh.shape[0], tail.shape[0]
+    t_act = t if active_tail < 0 or active_tail > t else active_tail
     x2 = x.reshape(-1, k)
     if x2.dtype != torch.float16:
         x2 = x2.to(torch.float16)
@@ -117,13 +121,32 @@ def linear_dense_tail(x: torch.Tensor, trellis: torch.Tensor, suh: torch.Tensor,
     if M == 0:
         return y.view(*x.shape[:-1], n + t)
     if M == 1:  # a column slice of one row is contiguous: the GEMV writes in place
-        ext().exl3_gemm(x2, trellis, y[:, :n], suh, torch.empty_like(x2), svh, -1, mcg, mul1, 0)
+        E.exl3_gemm(x2, trellis, y[:, :n], suh, torch.empty_like(x2), svh, -1, mcg, mul1, 0)
+    elif M <= MRF_MAX and _has_mrf(E) and E.exl3_gemv_mr_fused(
+            x2, [trellis], y[:, :n], [suh], [svh], K, mcg, mul1, 1, reserve_mr_counters(x.device)):
+        pass  # wrote directly into strided column slice y[:, :n] (zero-copy)
+    elif M <= ROWWISE_MAX and not (M <= MR_MAX and _has_mr(E) and E.exl3_gemv_mr_supported(M, k, n, K, mcg, mul1)):
+        xh = torch.empty_like(x2)
+        for r in range(M):
+            E.exl3_gemm(x2[r:r + 1], trellis, y[r:r + 1, :n], suh, xh[r:r + 1], svh, -1, mcg, mul1, 0)
     else:
         y[:, :n].copy_(exl3_linear(x2, trellis, suh, svh, K, mcg, mul1))
-    if M <= 4 and _tail_kernel() is not None:
-        _tail_kernel()[(M, t)](x2, tail, y, n, k, x2.stride(0), tail.stride(0), y.stride(0), BLOCK=1024)
+    if M <= 8 and _tail_kernel() is not None:
+        if t_act == 0:
+            y[:, n:].zero_()
+        else:
+            pad_blk = 1 << max(0, (t - t_act) - 1).bit_length() if t > t_act else 1
+            _tail_kernel()[(M, t_act)](
+                x2, tail, y, n, t_act, t, k, x2.stride(0), tail.stride(0), y.stride(0),
+                BLOCK=2048, PAD_BLK=pad_blk, num_warps=8)
     else:
-        y[:, n:].copy_(_tail_gemm(x2, tail))
+        if t_act == 0:
+            y[:, n:].zero_()
+        elif t_act < t:
+            y[:, n:n + t_act].copy_(_tail_gemm(x2, tail[:t_act]))
+            y[:, n + t_act:].zero_()
+        else:
+            y[:, n:].copy_(_tail_gemm(x2, tail))
     return y.view(*x.shape[:-1], n + t)
 
 
@@ -131,17 +154,18 @@ _TAIL = {}
 
 
 def _tail_kernel():
-    """Triton: y[m, n0 + t] = x[m] . tail[t] (fp32 accumulate), written in place. One launch for the 16
-    dense rows at decode instead of a skinny GEMM plus a copy into the merged output."""
+    """Triton: y[m, n0 + r] = x[m] . tail[r] (fp32 accumulate) for the `t_act` active rows, written in place,
+    and zero-fills any trailing padding rows [t_act, t_tot) without reading them from DRAM."""
     if "k" not in _TAIL:
         try:
             import triton
             import triton.language as tl
 
             @triton.jit
-            def _tail_dot(x_ptr, w_ptr, y_ptr, n0, K, sx, sw, sy, BLOCK: tl.constexpr):
-                m = tl.program_id(0)
-                r = tl.program_id(1)
+            def _tail_dot(x_ptr, w_ptr, y_ptr, n0, t_act, t_tot, K, sx, sw, sy,
+                          BLOCK: tl.constexpr, PAD_BLK: tl.constexpr):
+                m = tl.program_id(0).to(tl.int64)
+                r = tl.program_id(1).to(tl.int64)
                 acc = tl.zeros((BLOCK,), dtype=tl.float32)
                 for k0 in range(0, K, BLOCK):
                     o = k0 + tl.arange(0, BLOCK)
@@ -150,6 +174,10 @@ def _tail_kernel():
                     wv = tl.load(w_ptr + r * sw + o, mask=msk, other=0.0).to(tl.float32)
                     acc += xv * wv
                 tl.store(y_ptr + m * sy + n0 + r, tl.sum(acc, axis=0).to(tl.float16))
+                if r == 0 and t_act < t_tot:
+                    po = tl.arange(0, PAD_BLK)
+                    pm = (t_act + po) < t_tot
+                    tl.store(y_ptr + m * sy + n0 + t_act + po, tl.zeros((PAD_BLK,), dtype=tl.float16), mask=pm)
 
             _TAIL["k"] = _tail_dot
         except Exception:  # noqa: BLE001
@@ -159,7 +187,7 @@ def _tail_kernel():
 
 def _tail_gemm(x2: torch.Tensor, tail: torch.Tensor) -> torch.Tensor:
     # hipBLASLt picks a 48 us kernel for [1 x 8192] @ [8192 x 16]; vLLM's ROCm skinny GEMM takes 5.5 us
-    if x2.shape[0] <= 16:
+    if x2.is_cuda and x2.shape[0] <= 16:
         try:
             from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
             return rocm_unquantized_gemm_impl(x2, tail)
@@ -169,7 +197,7 @@ def _tail_gemm(x2: torch.Tensor, tail: torch.Tensor) -> torch.Tensor:
 
 
 @linear_dense_tail.register_fake
-def _(x, trellis, suh, svh, K, mcg, mul1, tail):
+def _(x, trellis, suh, svh, K, mcg, mul1, tail, active_tail=-1):
     return x.new_empty((*x.shape[:-1], svh.shape[0] + tail.shape[0]), dtype=torch.float16)
 
 

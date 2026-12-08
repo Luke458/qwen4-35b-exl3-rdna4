@@ -39,12 +39,17 @@ def _decoder(model):
     return (lm if lm is not None else model).model
 
 
-def _wrap_tap(fn, out: list):
+def _wrap_tap(fn, out: list, hc=None):
     @functools.wraps(fn)
     def tapped(*args, **kwargs):
         result = fn(*args, **kwargs)
-        # block_input may live in a reused workspace; the drafter reads it after the whole forward
-        out.append(result[1].clone())
+        t = result[1]
+        # block_input is freshly allocated unless hc_two_stage_max_tokens > 0 (bf16 workspace reuse)
+        need_clone = (
+            os.environ.get("EXL3_DFLASH_ZERO_CLONE", "1") == "0"
+            or (hc is not None and getattr(hc, "hc_two_stage_max_tokens", 0) > 0)
+        )
+        out.append(t.clone() if need_clone else t)
         return result
 
     tapped._exl3_tap = True
@@ -64,7 +69,7 @@ def set_aux_hidden_state_layers(self, layers) -> None:
         for name in ("mix", "combine_and_mix"):
             fn = getattr(hc, name)
             if not getattr(fn, "_exl3_tap", False):
-                setattr(hc, name, _wrap_tap(fn, out))
+                setattr(hc, name, _wrap_tap(fn, out, hc=hc))
     dec._exl3_taps = taps
     logger.info("exl3rocm: DFlash taps at the attention input of layers %s (after the HC mix)", list(taps))
 
@@ -230,6 +235,179 @@ def _host_codebooks(model) -> None:
     logger.info("exl3rocm: DFlash candidate codebooks in pinned host memory (%.0f MiB of VRAM freed)", moved / 2**20)
 
 
+def _apply_residual_scale(model, model_cls, scale: float) -> None:
+    import torch
+
+    inner = getattr(model, "model", None)
+    if scale == 1 or not isinstance(inner, model_cls) or getattr(inner, "_exl3_residual_scale", 1.0) != 1.0:
+        return
+    dtype = next(inner.layers[0].parameters()).dtype
+    if dtype != torch.float16:
+        return
+    with torch.no_grad():
+        for layer in inner.layers:
+            layer.self_attn.o_proj.weight.mul_(1.0 / scale)
+            layer.mlp.down_proj.weight.mul_(1.0 / scale)
+            for norm in (layer.input_layernorm, layer.post_attention_layernorm):
+                norm.variance_epsilon /= scale * scale
+        inner.norm.variance_epsilon /= scale * scale
+    inner._exl3_residual_scale = scale
+    logger.info("exl3rocm: DFlash drafter runs in fp16 with its residual stream scaled by 1/%g", scale)
+
+
+def _quantize_dflash_drafter(model) -> None:
+    """Post-load W8A16 group-128 int8 quantization of the DFlash2 drafter's dense fp16 linears
+    plus its derived ``_fused_kv_weight`` (~521 MiB -> ~265 MiB, freeing ~256 MiB of VRAM and
+    speeding up drafter GEMMs ~3x on gfx1201). ``EXL3_DFLASH_INT8=0`` keeps fp16."""
+    if os.environ.get("EXL3_DFLASH_INT8", "1") == "0":
+        return
+    import torch
+    from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+
+    from . import w8a16_linear
+
+    inner = getattr(model, "model", None)
+    if inner is None or getattr(inner, "_exl3_dflash_int8", False):
+        return
+    method = w8a16_linear.W8A16G128LinearMethod()
+    n_mod = 0
+    bytes_before = 0
+    bytes_after = 0
+    max_ws = 0
+    dev = None
+    with torch.no_grad():
+        for mod in inner.modules():
+            if not isinstance(mod, LinearBase):
+                continue
+            if not isinstance(getattr(mod, "quant_method", None), UnquantizedLinearMethod):
+                continue
+            w = getattr(mod, "weight", None)
+            if w is None or not w.is_cuda or w.ndim != 2 or w.dtype != torch.float16:
+                continue
+            n, k = w.shape
+            if k % w8a16_linear.GROUP_SIZE != 0 or n * k < 256 * w8a16_linear.GROUP_SIZE:
+                continue
+            dev = w.device
+            wq, sc_t = w8a16_linear.quantize_w8a16_g128(w.data)
+            bytes_before += w.numel() * w.element_size()
+            bytes_after += wq.numel() * wq.element_size() + sc_t.numel() * sc_t.element_size()
+            _, _, _, sk, _ = w8a16_linear._pick_config(16, n, k)
+            if sk > 1:
+                max_ws = max(max_ws, sk * 16 * n)
+            mod.register_buffer("exl3_wq", wq, persistent=False)
+            mod.register_buffer("exl3_sc_t", sc_t, persistent=False)
+            mod.quant_method = method
+            if "weight" in mod._parameters:
+                del mod._parameters["weight"]
+            n_mod += 1
+
+        fkv = getattr(inner, "_fused_kv_weight", None)
+        if fkv is not None and fkv.is_cuda and fkv.ndim == 2 and fkv.dtype == torch.float16 \
+                and fkv.shape[1] % w8a16_linear.GROUP_SIZE == 0:
+            n, k = fkv.shape
+            dev = fkv.device
+            wq, sc_t = w8a16_linear.quantize_w8a16_g128(fkv)
+            bytes_before += fkv.numel() * fkv.element_size()
+            bytes_after += wq.numel() * wq.element_size() + sc_t.numel() * sc_t.element_size()
+            _, _, _, sk, _ = w8a16_linear._pick_config(16, n, k)
+            if sk > 1:
+                max_ws = max(max_ws, sk * 16 * n)
+            inner._exl3_fused_kv_wq = wq
+            inner._exl3_fused_kv_sc = sc_t
+            inner._fused_kv_weight = None
+            n_mod += 1
+
+    if n_mod == 0:
+        return
+    if dev is not None and max_ws > 0:
+        w8a16_linear.reserve_splitk_ws(dev, max_ws)
+    inner._exl3_dflash_int8 = True
+    torch.cuda.empty_cache()
+    freed_mib = (bytes_before - bytes_after) / 2**20
+    logger.info(
+        "exl3rocm: EXL3_DFLASH_INT8=1: quantized %d DFlash drafter linears to W8A16 g128 "
+        "(%.0f -> %.0f MiB, %.0f MiB VRAM freed)",
+        n_mod, bytes_before / 2**20, bytes_after / 2**20, freed_mib,
+    )
+
+
+def _patch_dflash_context_kv() -> None:
+    """Use the quantized ``_exl3_fused_kv_wq`` inside ``DFlashQwen3Model._project_context_kv_token_major``."""
+    from vllm.model_executor.models import qwen3_dflash
+
+    model_cls = qwen3_dflash.DFlashQwen3Model
+    orig = model_cls._project_context_kv_token_major
+    if getattr(orig, "_exl3_dflash_int8", False):
+        return
+
+    @functools.wraps(orig)
+    def _project_context_kv_token_major(self, context_states, num_ctx, num_layers, num_kv_heads, head_dim):
+        wq = getattr(self, "_exl3_fused_kv_wq", None)
+        if wq is None:
+            return orig(self, context_states, num_ctx, num_layers, num_kv_heads, head_dim)
+        import torch
+        from . import w8a16_linear  # noqa: F401
+
+        normed = self._normalize_context_states(context_states)
+        all_kv_flat = torch.ops.exl3rocm.w8a16_g128_linear(normed, wq, self._exl3_fused_kv_sc, self._fused_kv_bias)
+        return all_kv_flat.view(num_ctx, num_layers, 2, num_kv_heads, head_dim)
+
+    _project_context_kv_token_major._exl3_dflash_int8 = True
+    model_cls._project_context_kv_token_major = _project_context_kv_token_major
+
+
+def _patch_dflash2_draft_vocab() -> None:
+    """Score only the target lm_head's pruned draft vocab groups in ``DFlash2Qwen3ForCausalLM.compute_candidates``
+    and map the top-k candidate indices back to global vocabulary IDs for ``CandidateSelector``.
+    Saves ~66% of DFlash2's lm_head + topk time (~0.7 ms/step at N=5). ``EXL3_DFLASH_DRAFT_VOCAB=0`` disables."""
+    if os.environ.get("EXL3_DFLASH_DRAFT_VOCAB", "1") == "0":
+        return
+    if os.environ.get("EXL3_DRAFT_VOCAB_BLOCKS", "640") == "0":
+        return
+    try:
+        from vllm.model_executor.models import qwen3_dflash2
+    except Exception:
+        return
+    import torch
+
+    from . import plugin
+
+    cls = qwen3_dflash2.DFlash2Qwen3ForCausalLM
+    orig = getattr(cls, "compute_candidates", None)
+    if orig is None or getattr(orig, "_exl3_dflash_dv", False):
+        return
+
+    @functools.wraps(orig)
+    def compute_candidates(self, hidden_states):
+        lm = self.lm_head
+        lp = self.candidate_logits_processor
+        if (
+            getattr(lm, "exl3_draft_groups", None) is None
+            or getattr(lm, "tp_size", 1) != 1
+            or (lp.scale <= 0.0 and lp.scale != 1.0)
+        ):
+            return orig(self, hidden_states)
+        from . import ops  # noqa: F401
+
+        sub = plugin._draft_logits(lm, hidden_states)
+        cols = lm.exl3_draft_cols
+        vocab = lp.org_vocab_size
+        if sum(lm.exl3_n) > vocab:
+            sub = sub.masked_fill((cols >= vocab)[None, :], float("-inf"))
+        k = self.model.candidate_selector.top_k
+        values, local_ids = torch.topk(sub, k, dim=-1)
+        ids = cols[local_ids].to(torch.int64)
+        values = values.float()
+        if lp.scale != 1.0:
+            values = values * lp.scale
+        if lp.soft_cap is not None:
+            values = torch.tanh(values / lp.soft_cap) * lp.soft_cap
+        return ids, values
+
+    compute_candidates._exl3_dflash_dv = True
+    cls.compute_candidates = compute_candidates
+
+
 def _residual_scale_fix() -> None:
     """Run a bf16-trained DFlash drafter in fp16 (the target's dtype) without overflow.
 
@@ -241,7 +419,6 @@ def _residual_scale_fix() -> None:
     o_proj and down_proj weights by 1/s and the residual norms' epsilon by 1/s^2. The final norm
     removes the factor before the candidate head. ``EXL3_DFLASH_SCALE`` (default 64; 1 = off)."""
     scale = float(os.environ.get("EXL3_DFLASH_SCALE", "64") or 1)
-    import torch
     from vllm.model_executor.models import qwen3_dflash
     from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dsp
 
@@ -261,6 +438,8 @@ def _residual_scale_fix() -> None:
         forward._exl3_dflash = True
         model_cls.forward = forward
 
+    _patch_dflash_context_kv()
+
     spec_cls = dsp.DFlashSpeculator
     if getattr(spec_cls.load_model, "_exl3_dflash", False):
         return
@@ -270,21 +449,8 @@ def _residual_scale_fix() -> None:
     def load_model(self, target_model):
         orig_load(self, target_model)
         _host_codebooks(self.model)
-        inner = getattr(self.model, "model", None)
-        if scale == 1 or not isinstance(inner, model_cls) or getattr(inner, "_exl3_residual_scale", 1.0) != 1.0:
-            return
-        dtype = next(inner.layers[0].parameters()).dtype
-        if dtype != torch.float16:
-            return
-        with torch.no_grad():
-            for layer in inner.layers:
-                layer.self_attn.o_proj.weight.mul_(1.0 / scale)
-                layer.mlp.down_proj.weight.mul_(1.0 / scale)
-                for norm in (layer.input_layernorm, layer.post_attention_layernorm):
-                    norm.variance_epsilon /= scale * scale
-            inner.norm.variance_epsilon /= scale * scale
-        inner._exl3_residual_scale = scale
-        logger.info("exl3rocm: DFlash drafter runs in fp16 with its residual stream scaled by 1/%g", scale)
+        _apply_residual_scale(self.model, model_cls, scale)
+        _quantize_dflash_drafter(self.model)
 
     load_model._exl3_dflash = True
     spec_cls.load_model = load_model
@@ -301,6 +467,7 @@ def install() -> None:
     _allow_dflash_method()
     _drafter_placeholders()
     _residual_scale_fix()
+    _patch_dflash2_draft_vocab()
     for cls in (m.Qwen4ExpForCausalLM, m.Qwen4ExpForConditionalGeneration):
         if getattr(cls.forward, "_exl3_dflash", False):
             continue

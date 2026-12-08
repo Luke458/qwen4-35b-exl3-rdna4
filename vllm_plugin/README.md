@@ -24,13 +24,18 @@ Status: experimental. Tested with two checkpoints on one GPU: Mia-AiLab's Qwen4-
 | path | what |
 |---|---|
 | `exl3rocm/plugin.py` | `exl3` quantization config, per-checkpoint-tensor ("group") linear method, fp8 / host embedding methods, EXL3 FusedMoE method, vLLM patches |
-| `exl3rocm/ops.py` | opaque torch custom ops over the compiled kernel extension |
-| `exl3rocm/moe_ops.py` | routed-expert compute for EXL3 MoE layers (graph-safe GEMV path for decode, batched reconstruct path for prefill) |
-| `exl3rocm/qwen4.py` | EXL3 dequantization of Qwen4's hyper-connection weights into dense tensors while loading |
+| `exl3rocm/ops.py` | opaque torch custom ops over the compiled kernel extension (incl. `EXL3_MRF_MAX=16`, `EXL3_MRF_HETERO=1`, `EXL3_GEMV_GROUPS=1`) |
+| `exl3rocm/moe_ops.py` | routed-expert compute for EXL3 MoE layers (graph-safe GEMV + deduplicated multi-token `exl3_mgemv_dedup` + single-block `moe_route_dedup`, batched reconstruct for prefill) |
+| `exl3rocm/moe_decode.py` | whole-block Qwen4 MoE fast path (`EXL3_MOE_DECODE=1`): `0009` 1-token shared+routed fusion (`EXL3_MOE_SHARED_FUSED=1`) and `0008` `T=2..8` fused shared+dedup-routed MoE (`EXL3_MOE_DEDUP_SHARED=1`) |
+| `exl3rocm/w8a16_linear.py` | single-kernel Triton WMMA + completion-counter Split-K W8A16 group-128 INT8 linear (`torch.ops.exl3rocm.w8a16_g128_linear`) |
+| `exl3rocm/hc_decode.py` | fused hyper-connection `hc_up_mix` (per-row INT8 `EXL3_HC_UP_INT8=1`) and W8A16 G128 `hc_down` (`EXL3_HC_DOWN_INT8=1`) |
+| `exl3rocm/gdn_spec_decode.py` | enables ROCm Triton `fused_gdn_decode_post_conv_mtp_triton` for FP16 speculative verification (`EXL3_GDN_SPEC_FUSE=1`) |
+| `exl3rocm/qsa_indexer_fused.py` | fused QSA indexer Q/K RMSNorm + MRoPE + compression + ring write (`EXL3_QSA_INDEXER_FUSE=1`) and `mul_sigmoid` output gate (`EXL3_QSA_GATE_FUSE=1`) |
+| `exl3rocm/qwen4.py` | EXL3 dequantization of Qwen4's hyper-connection weights into dense/INT8 tensors while loading |
 | `exl3rocm/qwen4_ngram.py` | Qwen4's 38 GiB PLE n-gram table served from the checkpoint files through the page cache (ROCm) |
 | `exl3rocm/octave.py` | Octave KV exact-window tables sized by `max_num_seqs` |
 | `exl3rocm/vision_cpu.py` | `EXL3_VISION_CPU=1`: the Qwen3-VL vision tower on the CPU in fp32 (the `vision-64k` / `vision-128k` profiles) |
-| `exl3rocm/dflash.py` | DFlash2 drafter support for Qwen4 (target taps, shared EXL3 head, fp16 residual scaling, host codebooks); no profile uses it |
+| `exl3rocm/dflash.py` | DFlash2 drafter support for Qwen4 (target taps, shared EXL3 head, fp16 residual scaling, host codebooks, W8A16 G128 INT8 `EXL3_DFLASH_INT8=1`, draft-vocab `compute_candidates` `EXL3_DFLASH_DRAFT_VOCAB=1`, zero-clone taps `EXL3_DFLASH_ZERO_CLONE=1`) |
 | `exl3rocm/vision_stream.py` | `EXL3_VISION_STREAM=1`: the vision tower on the GPU with its weights in pinned host memory, copied in block by block per image (the `vision-256k-host` profile) |
 | `exl3rocm/hisparse_qsa.py` | Qwen4 QSA main K/V in pinned host RAM through vLLM's HiSparse on the AMD/Octave path (the `*-host` profiles, with or without MTP); shared prefill staging, chunked resident gather, allocator trim, exact-ring reset on request admission (prefix caching); env: `EXL3_HISPARSE_EXACT=0` (no exact ring), `EXL3_HISPARSE_TRIM_MIB`, `EXL3_HISPARSE_PERSISTENT_STAGING=0`, `EXL3_HISPARSE_MEMLOG=N` (memory log) |
 | `exl3rocm/octave_exact.py`, `exl3rocm/csrc/octave_exact/` | Octave sparse attention with exact recent/sink rows keyed by logical position (for HiSparse's hot and staged rows): vLLM's `geometry.hip` patched at build time, JIT-built on first use into `~/.cache/exl3rocm` |
@@ -50,7 +55,7 @@ Status: experimental. Tested with two checkpoints on one GPU: Mia-AiLab's Qwen4-
 | `tools/longctx_bench.py`, `tools/concurrency_bench.py` | long-prompt prefill/decode, concurrent streams |
 | `tools/mem_probe.sh` | start a profile, report KV capacity and peak VRAM under stress |
 | `tools/calib_kv_means.py` | recompute `kv_means.pt` (run inside the image) |
-| `patches/exl3-fork/` | kernel patches on the pinned fork (decode GEMV, multi-row verify GEMV, graph-safe fused Hadamard, block-reduction lane-0 fix, input/output Hadamard inside the decode GEMV kernels) |
+| `patches/exl3-fork/` | kernel patches `0001`–`0010` on the pinned fork (decode GEMV, multi-row verify GEMV, graph-safe fused Hadamards, lane-0 reduction fix, RDNA4 issue-rate pipelining, streaming hetero MRF + fused shared/dedup multi-token MoE, 1-token shared MoE, mixed-width grouped GEMV) |
 | `patches/vllm-0.28.0-rdna4/` | legacy: vLLM 0.28 GDN metadata patch, mounted over the image by `run_exl3_server.sh` (main has the fix) |
 | `tests/xcheck_ext.py` | bitwise cross-check of two extension builds |
 | `tests/sweep_op.py` | fault-isolation sweep of the op over every checkpoint shape |
@@ -77,29 +82,27 @@ is installed editable) and `EXL3_EXT_DIR` (default `~/models/exl3ext-main`), kee
 container at start and forwards every `EXL3_*` environment variable. `tests/xcheck_ext.py` compares two extension
 builds bit for bit.
 
-## Qwen4-35B-A3B on vLLM main (measured 2026-12-06/07)
+## Qwen4-35B-A3B on vLLM main (measured 2026-12-08)
 
-Profiles, flags and measurements are in `../serve-qwen4.sh` and [`docs/QWEN4.md`](../docs/QWEN4.md#16-gb-profiles).
+Profiles, flags and measurements are in `../serve-qwen4.sh`, [`docs/BANDWIDTH_OPTIMIZATION_PLAN.md`](../docs/BANDWIDTH_OPTIMIZATION_PLAN.md), and [`docs/QWEN4.md`](../docs/QWEN4.md#16-gb-profiles).
 Common flags: `--max-num-seqs 1 --max-num-batched-tokens 1024 --tokenizer-mode hf
 --reasoning-parser qwen4 --enable-auto-tool-choice --tool-call-parser qwen4`, with `VLLM_USE_BREAKABLE_CUDAGRAPH=1`,
-`EXL3_EXPANDABLE_SEGMENTS=0` and `HSA_SCRATCH_SINGLE_LIMIT=33554432`. All but the host profiles add `--no-enable-prefix-caching`. Text profiles add `--language-model-only` and
-`EXL3_TEXT_ONLY=1`; all but the MTP profile add `--compilation-config '{"cudagraph_capture_sizes":[1]}'`.
-"Peak" is the server's own VRAM with a near-full prompt; the desktop allowance is 15,900 MiB minus it.
-Decode figures in bold were measured with the decode fusions (2026-12-08, `bench_client.py` median); the others
-predate them, which made decode 31-38% faster without MTP and 5-20% with it ([docs/QWEN4.md](../docs/QWEN4.md#decode-fusions)).
+`EXL3_EXPANDABLE_SEGMENTS=0`, `EXL3_HC_EXL3=0`, and `HSA_SCRATCH_SINGLE_LIMIT=33554432`. All but the host profiles add `--no-enable-prefix-caching`. Text profiles add `--language-model-only` and `EXL3_TEXT_ONLY=1`.
+"Peak" is the server's own VRAM (card peak minus desktop baseline); desktop headroom is `15,900 MiB − peak`.
 
-| profile | KV flags | other flags / env | peak | decode |
+| profile | KV flags | spec / mode flags | peak | decode (`--bench-mtp 512`) |
 |---|---|---|---:|---|
-| `256k-host` (default) | `octave_k3v4`, `262144`, `566231040` | `--enable-prefix-caching --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":2}}'`, `EXL3_HC_EXL3=down` | 14,590 MiB | **90.5 tok/s** |
-| `64k` | `--kv-cache-dtype octave_k3v4 --max-model-len 65536 --kv-cache-memory-bytes 503316480` | | 14,431 MiB | **99 tok/s** |
-| `128k` | `octave_k3v4`, `131072`, `943718400` | | 14,921 MiB | 71-73 tok/s |
-| `160k` | `octave_k3v4`, `163840`, `1205862400` | `EXL3_HC_EXL3=down` | 14,928 MiB | 70-71 tok/s |
-| `mtp1-64k` | `octave_k3v4`, `65536`, `629145600` | `--speculative-config '{"method":"mtp","num_speculative_tokens":1}'`, no capture override, `EXL3_HC_EXL3=down` | 14,815 MiB | **96 tok/s** |
-| `vision-32k` | `octave_k3v4`, `32768`, `314572800` | no `--language-model-only`, `EXL3_TEXT_ONLY=0`, `EXL3_HC_EXL3=down` | 14,810 MiB | ~70 tok/s (server) |
-| `fp8-48k` | `fp8`, `49152`, `704643072` | | 14,545 MiB | 79-80 tok/s |
+| `256k-host` (default) | `octave_k3v4`, `262144`, `566231040` | `--enable-prefix-caching`, HiSparse 2 GiB host, `[1]` | ~14,430 MiB | **129.3 tok/s** (short) |
+| `mtp3-64k` | `octave_k3v4`, `65536`, `629145600` | MTP-3, `[1,4]` | 14,861 MiB | **208.7 tok/s** (255 code / 269 math) |
+| `mtp2-64k` | `octave_k3v4`, `65536`, `629145600` | MTP-2, `[1,3]` | 14,860 MiB | **208.1 tok/s** (239 code / 245 math) |
+| `mtp3-128k-host` | `octave_k3v4`, `131072`, `461373440` | MTP-3, `[1,4]`, HiSparse 2 GiB host + PC | ~14,950 MiB | MTP-3 + 128k context |
+| `dflash2-16k` | `octave_k3v4`, `16384`, `680000000` | DFlash2 `N=5` INT8, `[1,6]` | 14,645 MiB | **198.7 tok/s** (**276 code / 298 math**) |
+| `dflash2-n7-16k` | `octave_k3v4`, `16384`, `870000000` | DFlash2 `N=7` INT8, `[1,8]` | 14,857 MiB | **174.1 tok/s** (260 code / 288 math) |
+| `mtp4-32k` | `octave_k3v4`, `32768`, `680000000` | MTP-4, `[1,5]` | 14,948 MiB | **199.8 tok/s** (246 code / 256 math) |
+| `64k` | `octave_k3v4`, `65536`, `503316480` | plain GPU-only, `[1]` | ~14,270 MiB | **129.3 tok/s** |
+| `fp8-48k` | `fp8`, `49152`, `704643072` | plain GPU-only, `[1]` | ~14,385 MiB | 8-bit KV alternative |
 
-`serve-qwen4.sh --list` shows every profile, including the other host RAM ones (`vision-256k-host`, `mtp1-128k-host`,
-`2x64k-host`) and the CPU vision tower profiles; their flags are built in the script's mode cases.
+`serve-qwen4.sh --list` shows every profile, including `mtp1-64k`, `mtp1-128k-host`, `128k`, `160k`, `2x64k-host`, and `vision-*`.
 
 Qwen4 switches (defaults in parentheses):
 - `EXL3_HOST_EMBEDDING` (auto: on for Qwen4): input embedding in pinned host memory, read through UVA (-966 MiB VRAM);
@@ -113,8 +116,12 @@ Qwen4 switches (defaults in parentheses):
 - `EXL3_ROWWISE_MAX` (4): linear layers on 2..N rows that the multi-row GEMV cannot take (it is `mul1`-only) run the
   single-row GEMV per row instead of reconstructing the fp16 weight; this made MTP pay off on `mcg` checkpoints
   before the decode fusions (now MTP is no faster than plain decode);
-- `EXL3_HC_EXL3` (0): `down` keeps the hyper-connection `input_mix_weight_down` as EXL3 (~300 MiB lower peak, ~3%
-  slower decode); `all` also keeps `input_mix_weight_up` (~9% slower decode); 0 dequantizes both to fp16;
+- `EXL3_HC_EXL3` (0): 0 dequantizes hyper-connection weights at load and quantizes `hc_up` (per-row INT8, `EXL3_HC_UP_INT8=1`) and `hc_down` (group-128 W8A16 single-kernel Triton WMMA, `EXL3_HC_DOWN_INT8=1`), freeing ~340 MiB over fp16 (~160–180 MiB smaller than `down`) while running faster across `M=1..8` (+0.0015 nats PPL over 24k tokens); `down` keeps `hc_down` as EXL3; `all` keeps both as EXL3;
+- `EXL3_DFLASH_INT8` (1), `EXL3_DFLASH_DRAFT_VOCAB` (1), `EXL3_DFLASH_ZERO_CLONE` (1): W8A16 G128 INT8 quantization of all 33 dense DFlash2 linears (-256 MiB VRAM, 3.8× faster drafter GEMMs), draft-vocab pruned `compute_candidates` (-0.74 ms/step), and zero-clone tap capture;
+- `EXL3_GDN_SPEC_FUSE` (1): enables ROCm Triton `fused_gdn_decode_post_conv_mtp_triton` for FP16 speculative decode (3.1× faster GDN verify);
+- `EXL3_QSA_INDEXER_FUSE` (1), `EXL3_QSA_GATE_FUSE` (1): fuses QSA indexer Q/K RMSNorm + MRoPE + compression + ring update and `mul_sigmoid` output gate;
+- `EXL3_MOE_DEDUP` (1), `EXL3_MOE_DEDUP_SHARED` (1): cross-token routed-expert deduplication and fused shared+routed multi-token MoE for `T=2..8` (patch 0008);
+- `EXL3_MRF_MAX` (16), `EXL3_MRF_HETERO` (1): extends `exl3_gemv_mr_fused` up to `M=16` and merges unequal-width groups sharing `K` into one flat-block launch;
 - `EXL3_QSA_LOGITS_BUFFER` (1): eager QSA indexer prefill writes its fp32 logits into one persistent buffer
   (`max_num_batched_tokens x max_model_len / 4`, at most 128 MiB) instead of a new allocation per step, which kept
   growing the allocator's reserved memory at long context;
@@ -149,6 +156,15 @@ extension without it still works.
 Patch 0007 (`0007-gemv-decode-pipeline.patch`) makes the decode GEMVs issue their weight decoding faster (16-bit
 codebook hash in scheduled inline asm, `ubfe` bitfields, software-pipelined weight loads, DPP Hadamard shuffles),
 bitwise equal to the build without it: plain decode 99 -> 102 tok/s offline, MTP with 2 drafts 138 -> 155.
+
+Patch 0008 (`0008-streaming-mrf-and-moe-dedup.patch`) extends `exl3_gemv_mr_fused` to `M=2..16` with `MR=6`
+specialization, grid-aware streaming LDS (`EXL3_GEMV_MRF_STREAM=1`, `EXL3_GEMV_MRF_STREAM_THRESH_KB`), flat-block
+heterogeneous-width group launches (`EXL3_GEMV_MR_FUSED_HETERO`), batched streaming Hadamard (`exl3_had_r_128_vals`),
+and `0007`-style ping-pong pipelined trellis loads; removes dead LDS staging when `!lds_core`; and adds
+`exl3_mgemv_dedup` plus `exl3_mgemv_dedup_shared` (fusing shared+deduplicated-routed MoE, LDS input Hadamard,
+on-the-fly SiLU-mul, and completion-counter output Hadamard into 2 launches for `T=2..8`, with streaming `5–8 KiB`
+LDS on `gate+up` for `T >= 5`). Bitwise equal on every shape; pushes MTP-2/3 to **208–209 tok/s** and DFlash2 `N=5`
+to **199 tok/s** (276 code / 298 math).
 
 Patch 0009 (`0009-moe-shared-fused.patch`) adds `exl3_moe_shared_mgemv`: at one token, `moe_decode.py` runs the
 shared expert as extra slots of the routed expert launches (gate/up in one, SiLU-mul + down in another), 4 kernels

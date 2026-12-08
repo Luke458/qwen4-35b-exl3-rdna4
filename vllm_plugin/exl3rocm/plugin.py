@@ -552,6 +552,7 @@ class Exl3DenseTailLinearMethod(LinearMethodBase):
         self.inner.create_weights(layer, input_size_per_partition, [n], input_size, n, params_dtype)
         tail = Parameter(torch.zeros(sum(parts[1:]), input_size_per_partition, dtype=params_dtype),
                          requires_grad=False)
+        layer.exl3_tail_active = 0
 
         def load(param, w, shard_id=None, *args, **kwargs):
             if shard_id is None:
@@ -561,6 +562,7 @@ class Exl3DenseTailLinearMethod(LinearMethodBase):
             off = sum(parts[1:shard_id])
             assert tuple(w.shape) == (parts[shard_id], input_size_per_partition), tuple(w.shape)
             param.data[off:off + w.shape[0]].copy_(w)
+            layer.exl3_tail_active = max(layer.exl3_tail_active, off + w.shape[0])
 
         tail.weight_loader = load
         layer.register_parameter("weight", tail)
@@ -571,7 +573,7 @@ class Exl3DenseTailLinearMethod(LinearMethodBase):
     def apply(self, layer, x, bias=None):
         y = torch.ops.exl3rocm.linear_dense_tail(
             x, layer.exl3_trellis_0, layer.exl3_suh_0, layer.exl3_svh_0, layer.exl3_K[0],
-            layer.exl3_is_mcg, layer.exl3_is_mul1, layer.weight)
+            layer.exl3_is_mcg, layer.exl3_is_mul1, layer.weight, getattr(layer, "exl3_tail_active", -1))
         if y.dtype != x.dtype:
             y = y.to(x.dtype)
         if bias is not None:
@@ -1562,6 +1564,10 @@ def register():
     hc_decode.install()  # Qwen4 hyper-connection mixing at decode: SiLU + up GEMM + gate-mix in one kernel
     from . import qsa_fused
     qsa_fused.install()  # Qwen4 attention: vLLM's fused q/k norm + RoPE + gate kernel on ROCm too
+    from . import qsa_indexer_fused
+    qsa_indexer_fused.install()  # Qwen4 QSA indexer prepare + output-gate Triton fusions for Octave KV
+    from . import gdn_spec_decode
+    gdn_spec_decode.install()  # Qwen4 GDN spec-decode: enable ROCm Triton fused post-conv MTP for fp16
     from . import gemma_norm
     gemma_norm.install()  # GemmaRMSNorm without residual: one Triton kernel instead of the native fallback
     _install_cached_memory_trim()

@@ -26,8 +26,8 @@ done
   && sed -i 's/-std=c++17/-std=c++20/g' "$WORK/src/setup.py" && echo "setup.py: -std=c++20 (torch >= 2.14)"
 (cd "$WORK/src" && find exllamav3/exllamav3_ext setup.py -type f | sort | xargs sha256sum | sha256sum) \
   | tee "$OUT/source_tree.sha256"
-# source tree of the tested native build (2026-12-08: fork pin, patches 0001-0007, 0009, 0010, C++20, torch 2.14)
-TESTED=3246446b8e645a2445861e1ddc3316ccaf3555e6c6508c05a0092326704c2540
+# source tree of the tested native build (2026-12-08: fork pin, patches 0001-0010, C++20, torch 2.14)
+TESTED=17ac6262b20289fcded04752b2be5d8ffc703e72bd8129fcee60160b20280882
 grep -q "^$TESTED " "$OUT/source_tree.sha256" && echo "source tree matches the tested build" \
   || echo "WARNING: source tree differs from the tested build ($TESTED)"
 "$PY" -c "import torch; print('torch', torch.__version__, 'hip', torch.version.hip)" | tee "$OUT/torch.txt"

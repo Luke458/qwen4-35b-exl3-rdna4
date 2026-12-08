@@ -1,0 +1,2354 @@
+diff --git a/exllamav3/exllamav3_ext/bindings.cpp b/exllamav3/exllamav3_ext/bindings.cpp
+index e326b06..11c16b8 100644
+--- a/exllamav3/exllamav3_ext/bindings.cpp
++++ b/exllamav3/exllamav3_ext/bindings.cpp
+@@ -160,6 +160,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+     m.def("exl3_gemv_mr_grouped", &exl3_gemv_mr_grouped, "exl3_gemv_mr_grouped");
+     m.def("exl3_gemv_mr_fused_supported", &exl3_gemv_mr_fused_supported, "exl3_gemv_mr_fused_supported");
+     m.def("exl3_gemv_mr_fused", &exl3_gemv_mr_fused, "exl3_gemv_mr_fused");
++    m.attr("EXL3_GEMV_MR_FUSED_HETERO") = true;
++    m.def("exl3_mgemv_dedup", &exl3_mgemv_dedup, "exl3_mgemv_dedup");
++    m.def("exl3_mgemv_dedup_shared_supported", &exl3_mgemv_dedup_shared_supported, "exl3_mgemv_dedup_shared_supported");
++    m.def("exl3_mgemv_dedup_shared", &exl3_mgemv_dedup_shared, "exl3_mgemv_dedup_shared");
+ #endif
+     m.def("exl3_gemm_num_kernel_shapes", &exl3_gemm_num_kernel_shapes, "exl3_gemm_num_kernel_shapes");
+     m.def("exl3_gemm_shape_compat", &exl3_gemm_shape_compat, "exl3_gemm_shape_compat");
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemv_mr.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemv_mr.cuh
+index b531c85..a6447bd 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemv_mr.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemv_mr.cuh
+@@ -57,3 +57,56 @@ bool exl3_gemv_mr_fused
+     int bszm_for_warps,
+     at::Tensor& counters
+ );
++
++// Deduplicated multi-token MoE GEMV (1 <= T <= 8, mcg or mul1, fp16 or fp32 C).
++bool exl3_mgemv_dedup
++(
++    const at::Tensor& A,
++    const at::Tensor& B_ptrs,
++    at::Tensor& C,
++    const at::Tensor& suh_ptrs,
++    at::Tensor& A_had,
++    const at::Tensor& svh_ptrs,
++    const at::Tensor& flat_ids,
++    const at::Tensor& u_exp,
++    const at::Tensor& u_cnt,
++    const at::Tensor& u_out_idx,
++    bool dual_gu,
++    int E_stride,
++    int top_k,
++    int K,
++    bool mcg,
++    bool mul1
++);
++
++// Fused multi-token (2 <= T <= 8) shared + deduplicated routed MoE GEMV:
++// fuses input Hadamard (LDS) + SiLU-mul (when act=true) + output Hadamard (completion counters)
++// and runs the shared expert alongside the deduplicated routed experts in 2 launches total.
++bool exl3_mgemv_dedup_shared_supported(int k, int n, int K_r, int K_s, bool mcg, bool mul1);
++
++bool exl3_mgemv_dedup_shared
++(
++    const at::Tensor& A,
++    const at::Tensor& A_s,
++    const at::Tensor& u_exp,
++    const at::Tensor& u_cnt,
++    const at::Tensor& u_slot,
++    const at::Tensor& B_r,
++    const at::Tensor& suh_r,
++    const at::Tensor& svh_r,
++    const at::Tensor& B_s,
++    const at::Tensor& suh_s,
++    const at::Tensor& svh_s,
++    at::Tensor& C_r,
++    at::Tensor& C_s,
++    at::Tensor& counters,
++    int T,
++    int top_k,
++    int E_stride,
++    int K_r,
++    int K_s,
++    bool mcg,
++    bool mul1,
++    bool act,
++    double act_limit
++);
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_kernel_rdna.hip.h b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_kernel_rdna.hip.h
+index df3360d..5bdbdde 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_kernel_rdna.hip.h
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_kernel_rdna.hip.h
+@@ -575,9 +575,9 @@ void exl3_gemv_dot_kernel
+ // reduction has a __syncthreads); the return value is the full dot product,
+ // meaningful for warp 0 lanes 0-15 only.
+ 
+-static inline size_t exl3_gemv_smem_bytes_splitk(int warps_per_block)
++static inline size_t exl3_gemv_smem_bytes_splitk(int warps_per_block, bool lds_core = true)
+ {
+-    return exl3_gemv_smem_bytes(warps_per_block) +
++    return (lds_core ? exl3_gemv_smem_bytes(warps_per_block) : 0) +
+            (size_t) warps_per_block * 16 * sizeof(float);
+ }
+ 
+@@ -668,7 +668,9 @@ void exl3_gemv_dot_kernel_splitk
+     constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
+     half* sh_b_dq = (half*) shared_mem;
+     uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
+-    float* sh_red = (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16);
++    float* sh_red = lds_core
++        ? (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16)
++        : (float*) shared_mem;
+     half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
+     uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+ 
+@@ -852,7 +854,9 @@ void exl3_gemv_dot_had_kernel_splitk
+     constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
+     half* sh_b_dq = (half*) shared_mem;
+     uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
+-    float* sh_red = (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16);
++    float* sh_red = lds_core
++        ? (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16)
++        : (float*) shared_mem;
+     half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
+     uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+ 
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_mr_rdna.hip b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_mr_rdna.hip
+index 47bf2d6..f0ec394 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_mr_rdna.hip
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_mr_rdna.hip
+@@ -109,6 +109,10 @@ struct Exl3MrGroups
+     half* C[EXL3_GEMV_MRG_MAX];               // output per group (column-offset pointer, row stride ldc)
+     const half* suh[EXL3_GEMV_MRG_MAX];
+     const half* svh[EXL3_GEMV_MRG_MAX];
++    int size_n[EXL3_GEMV_MRG_MAX];            // per-group N (divisible by 128)
++    int blk_off[EXL3_GEMV_MRG_MAX];           // starting blockIdx.x of group i (fused flat-block launch)
++    int ctr_off[EXL3_GEMV_MRG_MAX];           // starting 128-col counter offset of group i
++    int n_groups;
+ };
+ 
+ // Split-K form: one block per (n-tile, group), WARPS warps share the k range (== m1 splitk kernel)
+@@ -257,6 +261,7 @@ static void launch_mr_bits(bool splitk, int warps, int n_tiles, int groups, cons
+ {
+     if (m <= 2)      launch_mr_w<bits, 2>(splitk, warps, n_tiles, groups, g, k, n, m, ldc, stream);
+     else if (m <= 4) launch_mr_w<bits, 4>(splitk, warps, n_tiles, groups, g, k, n, m, ldc, stream);
++    else if (m <= 6) launch_mr_w<bits, 6>(splitk, warps, n_tiles, groups, g, k, n, m, ldc, stream);
+     else if (m <= 8) launch_mr_w<bits, 8>(splitk, warps, n_tiles, groups, g, k, n, m, ldc, stream);
+     else             launch_mr_w<bits, 16>(splitk, warps, n_tiles, groups, g, k, n, m, ldc, stream);
+ }
+@@ -380,9 +385,200 @@ void exl3_gemv_mr_grouped
+ // Counters: int32 device buffer from the caller (allocated once, outside graph capture), >= groups * n / 128,
+ // zero on first use; each counter is reset by the block that consumes it.
+ 
+-#define EXL3_GEMV_MRF_MAX_M 8
++#define EXL3_GEMV_MRF_MAX_M 16
+ #define EXL3_GEMV_MRF_LDS_MAX (60 * 1024)
+ 
++static size_t exl3_gemv_mrf_stream_thresh(bool splitk, int total_n_tiles)
++{
++    static const int env_kb = []() {
++        const char* env = std::getenv("EXL3_GEMV_MRF_STREAM_THRESH_KB");
++        return (env && env[0]) ? std::atoi(env) : -1;
++    }();
++    if (env_kb >= 0) return (size_t) env_kb * 1024u;
++    if (!splitk) return (size_t) 4 * 1024u;
++    // Small grids (<= 128 blocks = <= 2 blocks/CU on 64-CU RDNA4): streaming gains zero occupancy
++    // and flushes the 0007 software pipeline every 8 k-tiles (e.g. gdn_out/o_proj/shared_gu).
++    if (total_n_tiles <= 128) return (size_t) 48 * 1024u;
++    // Larger grids (gdn_qkvz 768 blocks, qsa_qkv 640 blocks): 16 KiB fits 4 blocks/CU non-streaming.
++    return (size_t) 16 * 1024u;
++}
++
++static bool exl3_gemv_mrf_stream_enabled()
++{
++    static const bool on = []() {
++        const char* env = std::getenv("EXL3_GEMV_MRF_STREAM");
++        return !(env && env[0] == '0');
++    }();
++    return on;
++}
++
++// Batched multi-row 128-element chunk rotation for STREAM=true: loads suh once and issues all m row
++// loads in flight before running exl3_had_r_128_vals (bitwise identical to had_hf_r_128_inner<true, false>).
++template <int MR>
++__device__ __forceinline__ void exl3_had_in_chunk_mr
++(
++    const half* __restrict__ A_in,
++    half* __restrict__ dst,
++    const half* __restrict__ suh_chunk,
++    const int size_k,
++    const int dst_stride,
++    const int m,
++    const int lane
++)
++{
++    const half4 sc = ((const half4*) suh_chunk)[lane];
++    if constexpr (MR <= 8)
++    {
++        half4 v[MR];
++        #pragma unroll
++        for (int r = 0; r < MR; ++r)
++            if (r < m) v[r] = ((const half4*) (A_in + (size_t) r * size_k))[lane];
++        #pragma unroll
++        for (int r = 0; r < MR; ++r)
++            if (r < m) exl3_had_r_128_vals(v[r], sc, dst + (size_t) r * dst_stride, lane, 0.088388347648f);
++    }
++    else
++    {
++        for (int r0 = 0; r0 < m; r0 += 4)
++        {
++            half4 v[4];
++            #pragma unroll
++            for (int b = 0; b < 4; ++b)
++                if (r0 + b < m) v[b] = ((const half4*) (A_in + (size_t) (r0 + b) * size_k))[lane];
++            #pragma unroll
++            for (int b = 0; b < 4; ++b)
++                if (r0 + b < m) exl3_had_r_128_vals(v[b], sc, dst + (size_t) (r0 + b) * dst_stride, lane, 0.088388347648f);
++        }
++    }
++}
++
++template <int bits, int cb, int MR>
++__device__ __forceinline__ void exl3_gemv_dot_chunk_mr_lds
++(
++    const half* __restrict__ A_chunk,  // rotated input chunk in LDS, [m][chunk_elems]
++    const uint16_t* __restrict__ B,
++    const int n_tiles,
++    const int tile_n,
++    const int lane,
++    const int k_tile_base,
++    const int n_kt,
++    const int m,
++    const int chunk_elems,
++    float (&accA)[MR],
++    float (&accB)[MR]
++)
++{
++    constexpr int tile_elements = 16 * bits;
++    const int r0 = (lane & 3) * 2;
++
++    Exl3BufWords bw { exl3_make_rsrc(B), 0u };
++    const uint32_t tile_bytes = (uint32_t) tile_elements * 2u;
++
++    int lk_start = 0;
++#if EXL3_GEMV_PREFETCH
++    {
++        constexpr int NW = (bits <= 4) ? 2 : (bits == 7 ? 8 : 4);
++        constexpr int U = (NW * 8 + 2 * MR <= 48) ? 4 : 2;
++        const int groups = n_kt / U;
++        uint32_t wa[U * NW], wb[U * NW];
++
++        auto load_group = [&](int lk0, uint32_t* dst)
++        {
++            #pragma unroll
++            for (int u = 0; u < U; ++u)
++            {
++                const uint32_t k_tile = (uint32_t) (k_tile_base + lk0 + u);
++                Exl3BufWords b { bw.rsrc, (k_tile * (uint32_t) n_tiles + (uint32_t) tile_n) * tile_bytes };
++                int c = 0;
++                FragB f0, f1;
++                dq_dispatch<bits, cb>(Exl3WordRec { b, dst + u * NW, &c }, lane << 3, f0, f1);
++            }
++        };
++
++        auto compute_group = [&](int lk0, const uint32_t* src)
++        {
++            #pragma unroll
++            for (int u = 0; u < U; ++u)
++            {
++                const int lk = lk0 + u;
++                int c = 0;
++                FragB frag0, frag1;
++                dq_dispatch<bits, cb>(Exl3WordSeq { src + u * NW, &c }, lane << 3, frag0, frag1);
++                #pragma unroll
++                for (int r = 0; r < MR; ++r)
++                {
++                    const half2* a2 = reinterpret_cast<const half2*>(A_chunk + (size_t) (r < m ? r : 0) * chunk_elems) + lk * 8 + (r0 >> 1);
++                    const half2 a01 = a2[0];
++                    const half2 a89 = a2[4];
++                    accA[r] = __builtin_amdgcn_fdot2(a01, frag0[0], accA[r], false);
++                    accA[r] = __builtin_amdgcn_fdot2(a89, frag0[1], accA[r], false);
++                    accB[r] = __builtin_amdgcn_fdot2(a01, frag1[0], accB[r], false);
++                    accB[r] = __builtin_amdgcn_fdot2(a89, frag1[1], accB[r], false);
++                }
++            }
++        };
++
++        if (groups > 0) load_group(0, wa);
++        int g = 0;
++        for (; g + 2 <= groups; g += 2)
++        {
++            const int lk0 = g * U;
++            load_group(lk0 + U, wb);
++            compute_group(lk0, wa);
++            if (g + 2 < groups) load_group(lk0 + 2 * U, wa);
++            compute_group(lk0 + U, wb);
++        }
++        if (g < groups) compute_group(g * U, wa);
++        lk_start = groups * U;
++    }
++#endif
++
++    #pragma unroll 2
++    for (int lk = lk_start; lk < n_kt; ++lk)
++    {
++        const int k_tile = k_tile_base + lk;
++        bw.soff = ((uint32_t) k_tile * (uint32_t) n_tiles + (uint32_t) tile_n) * tile_bytes;
++
++        FragB frag0, frag1;
++        dq_dispatch<bits, cb>(bw, lane << 3, frag0, frag1);
++
++        #pragma unroll
++        for (int r = 0; r < MR; ++r)
++        {
++            const half2* a2 = reinterpret_cast<const half2*>(A_chunk + (size_t) (r < m ? r : 0) * chunk_elems) + lk * 8 + (r0 >> 1);
++            const half2 a01 = a2[0];
++            const half2 a89 = a2[4];
++            accA[r] = __builtin_amdgcn_fdot2(a01, frag0[0], accA[r], false);
++            accA[r] = __builtin_amdgcn_fdot2(a89, frag0[1], accA[r], false);
++            accB[r] = __builtin_amdgcn_fdot2(a01, frag1[0], accB[r], false);
++            accB[r] = __builtin_amdgcn_fdot2(a89, frag1[1], accB[r], false);
++        }
++    }
++}
++
++template <int MR>
++__device__ __forceinline__ void exl3_gemv_mr_warp_reduce
++(
++    const float (&accA)[MR],
++    const float (&accB)[MR],
++    const int lane,
++    float (&out)[MR]
++)
++{
++    #pragma unroll
++    for (int r = 0; r < MR; ++r)
++    {
++        float a = accA[r], b = accB[r];
++        a += __shfl_xor(a, 1, 32);
++        a += __shfl_xor(a, 2, 32);
++        b += __shfl_xor(b, 1, 32);
++        b += __shfl_xor(b, 2, 32);
++        float vA = __shfl(a, (lane & 7) * 4, 32);
++        float vB = __shfl(b, (lane & 7) * 4, 32);
++        out[r] = (lane & 8) ? vB : vA;
++    }
++}
++
+ template <int bits, int cb, int MR>
+ __device__ __forceinline__ void exl3_gemv_dot_tile_direct_mr_lds
+ (
+@@ -391,7 +587,7 @@ __device__ __forceinline__ void exl3_gemv_dot_tile_direct_mr_lds
+     const int n_tiles,
+     const int tile_n,
+     const int lane,
+-    const int kb_begin,
++    int kb_begin,
+     const int kb_end,
+     const int m,
+     const int size_k,
+@@ -408,6 +604,64 @@ __device__ __forceinline__ void exl3_gemv_dot_tile_direct_mr_lds
+     Exl3BufWords bw { exl3_make_rsrc(B), 0u };
+     const uint32_t tile_bytes = (uint32_t) tile_elements * 2u;
+ 
++#if EXL3_GEMV_PREFETCH
++    {
++        constexpr int NW = (bits <= 4) ? 2 : (bits == 7 ? 8 : 4);
++        constexpr int U = (NW * 8 + 2 * MR <= 48) ? 4 : 2;
++        const int groups = (kb_end - kb_begin) / U;
++        uint32_t wa[U * NW], wb[U * NW];
++
++        auto load_group = [&](int k0, uint32_t* dst)
++        {
++            #pragma unroll
++            for (int u = 0; u < U; ++u)
++            {
++                const uint32_t k_tile = (uint32_t) (k0 + u);
++                Exl3BufWords b { bw.rsrc, (k_tile * (uint32_t) n_tiles + (uint32_t) tile_n) * tile_bytes };
++                int c = 0;
++                FragB f0, f1;
++                dq_dispatch<bits, cb>(Exl3WordRec { b, dst + u * NW, &c }, lane << 3, f0, f1);
++            }
++        };
++
++        auto compute_group = [&](int k0, const uint32_t* src)
++        {
++            #pragma unroll
++            for (int u = 0; u < U; ++u)
++            {
++                const int k_tile = k0 + u;
++                int c = 0;
++                FragB frag0, frag1;
++                dq_dispatch<bits, cb>(Exl3WordSeq { src + u * NW, &c }, lane << 3, frag0, frag1);
++                #pragma unroll
++                for (int r = 0; r < MR; ++r)
++                {
++                    const half2* a2 = reinterpret_cast<const half2*>(A + (size_t) (r < m ? r : 0) * size_k) + k_tile * 8 + (r0 >> 1);
++                    const half2 a01 = a2[0];
++                    const half2 a89 = a2[4];
++                    accA[r] = __builtin_amdgcn_fdot2(a01, frag0[0], accA[r], false);
++                    accA[r] = __builtin_amdgcn_fdot2(a89, frag0[1], accA[r], false);
++                    accB[r] = __builtin_amdgcn_fdot2(a01, frag1[0], accB[r], false);
++                    accB[r] = __builtin_amdgcn_fdot2(a89, frag1[1], accB[r], false);
++                }
++            }
++        };
++
++        if (groups > 0) load_group(kb_begin, wa);
++        int g = 0;
++        for (; g + 2 <= groups; g += 2)
++        {
++            const int k0 = kb_begin + g * U;
++            load_group(k0 + U, wb);
++            compute_group(k0, wa);
++            if (g + 2 < groups) load_group(k0 + 2 * U, wa);
++            compute_group(k0 + U, wb);
++        }
++        if (g < groups) compute_group(kb_begin + g * U, wa);
++        kb_begin += groups * U;
++    }
++#endif
++
+     #pragma unroll 2
+     for (int k_tile = kb_begin; k_tile < kb_end; k_tile++)
+     {
+@@ -430,99 +684,194 @@ __device__ __forceinline__ void exl3_gemv_dot_tile_direct_mr_lds
+         }
+     }
+ 
+-    #pragma unroll
+-    for (int r = 0; r < MR; ++r)
+-    {
+-        float a = accA[r], b = accB[r];
+-        a += __shfl_xor(a, 1, 32);
+-        a += __shfl_xor(a, 2, 32);
+-        b += __shfl_xor(b, 1, 32);
+-        b += __shfl_xor(b, 2, 32);
+-        float vA = __shfl(a, (lane & 7) * 4, 32);
+-        float vB = __shfl(b, (lane & 7) * 4, 32);
+-        out[r] = (lane & 8) ? vB : vA;
+-    }
++    exl3_gemv_mr_warp_reduce<MR>(accA, accB, lane, out);
+ }
+ 
+ template <int WARPS, int MR, bool SPLITK>
+ __host__ __device__ constexpr int exl3_gemv_mrf_red_floats() { return SPLITK ? WARPS * 16 * MR : 0; }
+ 
+-template <int bits, int cb, int WARPS, int MR, bool SPLITK>
++template <int bits, int cb, int WARPS, int MR, bool SPLITK, bool STREAM>
+ __global__ __launch_bounds__(WARPS * 32)
+ void exl3_gemv_mr_fused_kernel
+ (
+     const Exl3MrGroups g,
+     const half* __restrict__ A_in,     // [m][size_k], shared by the groups
+     const int size_k,
+-    const int size_n,
+     const int m,
+     const int ldc,
+     int* __restrict__ counters
+ )
+ {
+     extern __shared__ __align__(16) char exl3_mrf_smem[];
+-    constexpr int RED = exl3_gemv_mrf_red_floats<WARPS, MR, SPLITK>();
+     float* sh_red = (float*) exl3_mrf_smem;
+-    half* sh_a = (half*) (exl3_mrf_smem + RED * sizeof(float));
+ 
+     const int warp_id = __builtin_amdgcn_readfirstlane(threadIdx.x / 32);
+     const int lane = threadIdx.x % 32;
+-    const int grp = blockIdx.y;
++    int grp = 0;
++    if (g.n_groups > 1)
++    {
++        #pragma unroll
++        for (int gi = 1; gi < EXL3_GEMV_MRG_MAX; ++gi)
++            if (gi < g.n_groups && (int) blockIdx.x >= g.blk_off[gi]) grp = gi;
++    }
++    const int local_bx = (int) blockIdx.x - g.blk_off[grp];
++    const int size_n = g.size_n[grp];
+     const int n_tiles = size_n / 16;
+     const uint16_t* B = g.B[grp];
+     half* C = g.C[grp];
++    // Launched with gridDim.y == 1 so blockIdx.y == 0 (had_hf_r_128_inner adds blockIdx.y * 128 to scale)
++    const half* suh = g.suh[grp];
+ 
+-    // 1. input rotation, as exl3_gemv_mr_had_in_kernel (batched loads, patch 0007)
+-    exl3_had_in_batched(A_in, sh_a, g.suh[grp], m * size_k / 128, size_k, warp_id, WARPS, lane);
+-    __syncthreads();
+-
+-    // 2. dot: the split-K form (one tile per block, warps share k) or the whole-k form (one tile per warp)
+     const int num_k_tiles = size_k / 16;
++    const int num_chunks = size_k / 128;
+     int seg;
+-    if constexpr (SPLITK)
++
++    if constexpr (STREAM)
+     {
+-        const int tile_n = blockIdx.x;
+-        const int chunk = (num_k_tiles + WARPS - 1) / WARPS;
+-        const int kb0 = warp_id * chunk;
+-        const int kb1 = kb0 + chunk < num_k_tiles ? kb0 + chunk : num_k_tiles;
+-        float acc[MR];
+-        #pragma unroll
+-        for (int r = 0; r < MR; ++r) acc[r] = 0.0f;
+-        if (kb0 < kb1)
+-            exl3_gemv_dot_tile_direct_mr_lds<bits, cb, MR>(sh_a, B, n_tiles, tile_n, lane, kb0, kb1, m, size_k, acc);
+-        if (lane < 16)
++        // Streaming 128-element Hadamard chunks: LDS stays O(WARPS * m * 128) independent of size_k,
++        // and overlaps sh_red (used only after the K-loop) with sh_a in split-K mode.
++        if constexpr (SPLITK)
+         {
++            const int tile_n = local_bx;
++            const int c_per_warp = (num_chunks + WARPS - 1) / WARPS;
++            const int c0 = warp_id * c_per_warp;
++            const int c1 = c0 + c_per_warp < num_chunks ? c0 + c_per_warp : num_chunks;
++            half* my_sh_a = (half*) exl3_mrf_smem + (size_t) warp_id * m * 128;
++
++            float accA[MR], accB[MR];
+             #pragma unroll
+-            for (int r = 0; r < MR; ++r) sh_red[(r * WARPS + warp_id) * 16 + lane] = acc[r];
+-        }
+-        __syncthreads();
+-        if (lane < 16)
+-        {
+-            for (int r = warp_id; r < m && r < MR; r += WARPS)
++            for (int r = 0; r < MR; ++r) { accA[r] = 0.0f; accB[r] = 0.0f; }
++
++            for (int c = c0; c < c1; ++c)
+             {
+-                float total = 0.0f;
+-                #pragma unroll
+-                for (int w = 0; w < WARPS; ++w) total += sh_red[(r * WARPS + w) * 16 + lane];
+-                C[(size_t) r * ldc + tile_n * 16 + lane] = __float2half(total);
++                const int k_off = c * 128;
++                exl3_had_in_chunk_mr<MR>(A_in + k_off, my_sh_a, suh + k_off, size_k, 128, m, lane);
++                exl3_gemv_dot_chunk_mr_lds<bits, cb, MR>(
++                    my_sh_a, B, n_tiles, tile_n, lane, c * 8, 8, m, 128, accA, accB);
+             }
+-        }
+-        seg = tile_n >> 3;
+-    }
+-    else
+-    {
+-        const int tile_n = blockIdx.x * WARPS + warp_id;
+-        if (tile_n < n_tiles)
+-        {
++
+             float acc[MR];
+-            exl3_gemv_dot_tile_direct_mr_lds<bits, cb, MR>(sh_a, B, n_tiles, tile_n, lane, 0, num_k_tiles, m, size_k, acc);
++            exl3_gemv_mr_warp_reduce<MR>(accA, accB, lane, acc);
++
++            // All warps done reading overlapped sh_a before writing sh_red
++            __syncthreads();
+             if (lane < 16)
+             {
+                 #pragma unroll
+-                for (int r = 0; r < MR; ++r)
+-                    if (r < m) C[(size_t) r * ldc + tile_n * 16 + lane] = __float2half(acc[r]);
++                for (int r = 0; r < MR; ++r) sh_red[(r * WARPS + warp_id) * 16 + lane] = acc[r];
+             }
++            __syncthreads();
++            if (lane < 16)
++            {
++                for (int r = warp_id; r < m && r < MR; r += WARPS)
++                {
++                    float total = 0.0f;
++                    #pragma unroll
++                    for (int w = 0; w < WARPS; ++w) total += sh_red[(r * WARPS + w) * 16 + lane];
++                    C[(size_t) r * ldc + tile_n * 16 + lane] = __float2half(total);
++                }
++            }
++            seg = tile_n >> 3;
++        }
++        else
++        {
++            const int tile_n = local_bx * WARPS + warp_id;
++            constexpr int STEP_ELEMS = WARPS * 128;
++            half* sh_a = (half*) exl3_mrf_smem;
++            float accA[MR], accB[MR];
++            #pragma unroll
++            for (int r = 0; r < MR; ++r) { accA[r] = 0.0f; accB[r] = 0.0f; }
++
++            for (int c0 = 0; c0 < num_chunks; c0 += WARPS)
++            {
++                const int c = c0 + warp_id;
++                if (c < num_chunks)
++                {
++                    const int k_off = c * 128;
++                    exl3_had_in_chunk_mr<MR>(A_in + k_off, sh_a + warp_id * 128, suh + k_off, size_k, STEP_ELEMS, m, lane);
++                }
++                __syncthreads();
++                if (tile_n < n_tiles)
++                {
++                    const int rem_kt = num_k_tiles - c0 * 8;
++                    const int n_kt = rem_kt < WARPS * 8 ? rem_kt : WARPS * 8;
++                    exl3_gemv_dot_chunk_mr_lds<bits, cb, MR>(
++                        sh_a, B, n_tiles, tile_n, lane, c0 * 8, n_kt, m, STEP_ELEMS, accA, accB);
++                }
++                __syncthreads();
++            }
++
++            if (tile_n < n_tiles)
++            {
++                float acc[MR];
++                exl3_gemv_mr_warp_reduce<MR>(accA, accB, lane, acc);
++                if (lane < 16)
++                {
++                    #pragma unroll
++                    for (int r = 0; r < MR; ++r)
++                        if (r < m) C[(size_t) r * ldc + tile_n * 16 + lane] = __float2half(acc[r]);
++                }
++            }
++            seg = (local_bx * WARPS) >> 3;
++        }
++    }
++    else
++    {
++        // Overlap sh_a with sh_red (used only after all warps finish reading sh_a) so LDS stays minimal.
++        half* sh_a = (half*) exl3_mrf_smem;
++
++        // 1. input rotation, as exl3_gemv_mr_had_in_kernel (batched loads, patch 0007)
++        exl3_had_in_batched(A_in, sh_a, suh, m * num_chunks, size_k, warp_id, WARPS, lane);
++        __syncthreads();
++
++        // 2. dot: the split-K form (one tile per block, warps share k) or the whole-k form (one tile per warp)
++        if constexpr (SPLITK)
++        {
++            const int tile_n = local_bx;
++            const int chunk = (num_k_tiles + WARPS - 1) / WARPS;
++            const int kb0 = warp_id * chunk;
++            const int kb1 = kb0 + chunk < num_k_tiles ? kb0 + chunk : num_k_tiles;
++            float acc[MR];
++            #pragma unroll
++            for (int r = 0; r < MR; ++r) acc[r] = 0.0f;
++            if (kb0 < kb1)
++                exl3_gemv_dot_tile_direct_mr_lds<bits, cb, MR>(sh_a, B, n_tiles, tile_n, lane, kb0, kb1, m, size_k, acc);
++            // All warps done reading overlapped sh_a before writing sh_red
++            __syncthreads();
++            if (lane < 16)
++            {
++                #pragma unroll
++                for (int r = 0; r < MR; ++r) sh_red[(r * WARPS + warp_id) * 16 + lane] = acc[r];
++            }
++            __syncthreads();
++            if (lane < 16)
++            {
++                for (int r = warp_id; r < m && r < MR; r += WARPS)
++                {
++                    float total = 0.0f;
++                    #pragma unroll
++                    for (int w = 0; w < WARPS; ++w) total += sh_red[(r * WARPS + w) * 16 + lane];
++                    C[(size_t) r * ldc + tile_n * 16 + lane] = __float2half(total);
++                }
++            }
++            seg = tile_n >> 3;
++        }
++        else
++        {
++            const int tile_n = local_bx * WARPS + warp_id;
++            if (tile_n < n_tiles)
++            {
++                float acc[MR];
++                exl3_gemv_dot_tile_direct_mr_lds<bits, cb, MR>(sh_a, B, n_tiles, tile_n, lane, 0, num_k_tiles, m, size_k, acc);
++                if (lane < 16)
++                {
++                    #pragma unroll
++                    for (int r = 0; r < MR; ++r)
++                        if (r < m) C[(size_t) r * ldc + tile_n * 16 + lane] = __float2half(acc[r]);
++                }
++            }
++            seg = (local_bx * WARPS) >> 3;
+         }
+-        seg = (blockIdx.x * WARPS) >> 3;
+     }
+ 
+     // 3. output rotation by the last block of each 128-column group (8 tiles: 8 split-K blocks, or 8 / WARPS
+@@ -531,14 +880,14 @@ void exl3_gemv_mr_fused_kernel
+     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+     __syncthreads();
+     __shared__ int sh_last;
+-    int* ctr = counters + grp * (size_n / 128) + seg;
++    int* ctr = counters + g.ctr_off[grp] + seg;
+     if (threadIdx.x == 0)
+         sh_last = (atomicAdd(ctr, 1) == ARRIVALS - 1) ? 1 : 0;
+     __syncthreads();
+     if (sh_last)
+     {
+         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+-        const half* svh = g.svh[grp] - (int64_t) blockIdx.y * 128;
++        const half* svh = g.svh[grp];
+         for (int r = warp_id; r < m; r += WARPS)
+         {
+             half* p = C + (size_t) r * ldc + seg * 128;
+@@ -549,78 +898,135 @@ void exl3_gemv_mr_fused_kernel
+     }
+ }
+ 
+-template <int bits, int cb, int MR, int W, bool SK>
+-static void launch_mrf_one(int grid_x, int groups, const Exl3MrGroups& g, const half* A, int k, int n, int m, int ldc,
++static size_t exl3_gemv_mrf_smem_bytes(int m, int k, bool splitk, int warps, bool stream)
++{
++    const int mr = m <= 2 ? 2 : m <= 4 ? 4 : m <= 6 ? 6 : m <= 8 ? 8 : 16;
++    const size_t red = splitk ? (size_t) warps * 16 * mr * sizeof(float) : 0;
++    if (!stream)
++    {
++        const size_t sa = (size_t) m * k * sizeof(half);
++        return sa > red ? sa : red;
++    }
++    if (splitk)
++    {
++        const size_t sa = (size_t) warps * m * 128 * sizeof(half);
++        return sa > red ? sa : red;
++    }
++    return (size_t) m * warps * 128 * sizeof(half);
++}
++
++template <int bits, int cb, int MR, int W, bool SK, bool ST>
++static void launch_mrf_one(int total_blocks, const Exl3MrGroups& g, const half* A, int k, int m, int ldc,
+                            int* counters, cudaStream_t stream)
+ {
+-    const size_t smem = (size_t) exl3_gemv_mrf_red_floats<W, MR, SK>() * sizeof(float) + (size_t) m * k * sizeof(half);
+-    auto kernel = exl3_gemv_mr_fused_kernel<bits, cb, W, MR, SK>;
+-    hipLaunchKernelGGL(kernel, dim3(grid_x, groups), dim3(W * 32), smem, stream, g, A, k, n, m, ldc, counters);
++    const size_t smem = exl3_gemv_mrf_smem_bytes(m, k, SK, W, ST);
++    auto kernel = exl3_gemv_mr_fused_kernel<bits, cb, W, MR, SK, ST>;
++    hipLaunchKernelGGL(kernel, dim3(total_blocks, 1), dim3(W * 32), smem, stream, g, A, k, m, ldc, counters);
++}
++
++template <int bits, int cb, int MR, bool ST>
++static void launch_mrf_s(bool splitk, int warps, int total_blocks, const Exl3MrGroups& g, const half* A,
++                         int k, int m, int ldc, int* counters, cudaStream_t stream)
++{
++    if (!splitk)         launch_mrf_one<bits, cb, MR, 4, false, ST>(total_blocks, g, A, k, m, ldc, counters, stream);
++    else if (warps == 4) launch_mrf_one<bits, cb, MR, 4, true,  ST>(total_blocks, g, A, k, m, ldc, counters, stream);
++    else if (warps == 8) launch_mrf_one<bits, cb, MR, 8, true,  ST>(total_blocks, g, A, k, m, ldc, counters, stream);
++    else if constexpr (MR <= 8)
++                         launch_mrf_one<bits, cb, MR, 16, true, ST>(total_blocks, g, A, k, m, ldc, counters, stream);
++    else                 launch_mrf_one<bits, cb, MR, 8, true,  ST>(total_blocks, g, A, k, m, ldc, counters, stream);
+ }
+ 
+ template <int bits, int cb, int MR>
+-static void launch_mrf(bool splitk, int warps, int n_tiles, int groups, const Exl3MrGroups& g, const half* A,
+-                       int k, int n, int m, int ldc, int* counters, cudaStream_t stream)
++static void launch_mrf(bool splitk, bool stream_lds, int warps, int total_blocks, const Exl3MrGroups& g,
++                       const half* A, int k, int m, int ldc, int* counters, cudaStream_t stream)
+ {
+-    if (!splitk)         launch_mrf_one<bits, cb, MR, 4, false>((n_tiles + 3) / 4, groups, g, A, k, n, m, ldc, counters, stream);
+-    else if (warps == 4) launch_mrf_one<bits, cb, MR, 4, true>(n_tiles, groups, g, A, k, n, m, ldc, counters, stream);
+-    else if (warps == 8) launch_mrf_one<bits, cb, MR, 8, true>(n_tiles, groups, g, A, k, n, m, ldc, counters, stream);
+-    else                 launch_mrf_one<bits, cb, MR, 16, true>(n_tiles, groups, g, A, k, n, m, ldc, counters, stream);
++    if (stream_lds) launch_mrf_s<bits, cb, MR, true>(splitk, warps, total_blocks, g, A, k, m, ldc, counters, stream);
++    else            launch_mrf_s<bits, cb, MR, false>(splitk, warps, total_blocks, g, A, k, m, ldc, counters, stream);
+ }
+ 
+ template <int bits, int cb>
+-static void launch_mrf_m(bool splitk, int warps, int n_tiles, int groups, const Exl3MrGroups& g, const half* A,
+-                         int k, int n, int m, int ldc, int* counters, cudaStream_t stream)
++static void launch_mrf_m(bool splitk, bool stream_lds, int warps, int total_blocks, const Exl3MrGroups& g,
++                         const half* A, int k, int m, int ldc, int* counters, cudaStream_t stream)
+ {
+-    if (m <= 2)      launch_mrf<bits, cb, 2>(splitk, warps, n_tiles, groups, g, A, k, n, m, ldc, counters, stream);
+-    else if (m <= 4) launch_mrf<bits, cb, 4>(splitk, warps, n_tiles, groups, g, A, k, n, m, ldc, counters, stream);
+-    else             launch_mrf<bits, cb, 8>(splitk, warps, n_tiles, groups, g, A, k, n, m, ldc, counters, stream);
++    if (m <= 2)      launch_mrf<bits, cb, 2>(splitk, stream_lds, warps, total_blocks, g, A, k, m, ldc, counters, stream);
++    else if (m <= 4) launch_mrf<bits, cb, 4>(splitk, stream_lds, warps, total_blocks, g, A, k, m, ldc, counters, stream);
++    else if (m <= 6) launch_mrf<bits, cb, 6>(splitk, stream_lds, warps, total_blocks, g, A, k, m, ldc, counters, stream);
++    else if (m <= 8) launch_mrf<bits, cb, 8>(splitk, stream_lds, warps, total_blocks, g, A, k, m, ldc, counters, stream);
++    else             launch_mrf<bits, cb, 16>(splitk, stream_lds, warps, total_blocks, g, A, k, m, ldc, counters, stream);
+ }
+ 
+ template <int cb>
+-static void launch_mrf_k(int K, bool splitk, int warps, int n_tiles, int groups, const Exl3MrGroups& g, const half* A,
+-                         int k, int n, int m, int ldc, int* counters, cudaStream_t stream)
++static void launch_mrf_k(int K, bool splitk, bool stream_lds, int warps, int total_blocks, const Exl3MrGroups& g,
++                         const half* A, int k, int m, int ldc, int* counters, cudaStream_t stream)
+ {
+     switch (K)
+     {
+-        case 1: launch_mrf_m<1, cb>(splitk, warps, n_tiles, groups, g, A, k, n, m, ldc, counters, stream); break;
+-        case 2: launch_mrf_m<2, cb>(splitk, warps, n_tiles, groups, g, A, k, n, m, ldc, counters, stream); break;
+-        case 3: launch_mrf_m<3, cb>(splitk, warps, n_tiles, groups, g, A, k, n, m, ldc, counters, stream); break;
+-        case 4: launch_mrf_m<4, cb>(splitk, warps, n_tiles, groups, g, A, k, n, m, ldc, counters, stream); break;
+-        case 5: launch_mrf_m<5, cb>(splitk, warps, n_tiles, groups, g, A, k, n, m, ldc, counters, stream); break;
+-        case 6: launch_mrf_m<6, cb>(splitk, warps, n_tiles, groups, g, A, k, n, m, ldc, counters, stream); break;
+-        case 7: launch_mrf_m<7, cb>(splitk, warps, n_tiles, groups, g, A, k, n, m, ldc, counters, stream); break;
+-        default: launch_mrf_m<8, cb>(splitk, warps, n_tiles, groups, g, A, k, n, m, ldc, counters, stream); break;
++        case 1: launch_mrf_m<1, cb>(splitk, stream_lds, warps, total_blocks, g, A, k, m, ldc, counters, stream); break;
++        case 2: launch_mrf_m<2, cb>(splitk, stream_lds, warps, total_blocks, g, A, k, m, ldc, counters, stream); break;
++        case 3: launch_mrf_m<3, cb>(splitk, stream_lds, warps, total_blocks, g, A, k, m, ldc, counters, stream); break;
++        case 4: launch_mrf_m<4, cb>(splitk, stream_lds, warps, total_blocks, g, A, k, m, ldc, counters, stream); break;
++        case 5: launch_mrf_m<5, cb>(splitk, stream_lds, warps, total_blocks, g, A, k, m, ldc, counters, stream); break;
++        case 6: launch_mrf_m<6, cb>(splitk, stream_lds, warps, total_blocks, g, A, k, m, ldc, counters, stream); break;
++        case 7: launch_mrf_m<7, cb>(splitk, stream_lds, warps, total_blocks, g, A, k, m, ldc, counters, stream); break;
++        default: launch_mrf_m<8, cb>(splitk, stream_lds, warps, total_blocks, g, A, k, m, ldc, counters, stream); break;
+     }
+ }
+ 
+-static bool exl3_gemv_mrf_lds_ok(int m, int k, bool splitk, int warps)
++static bool exl3_gemv_mrf_pick(int m, int k, bool splitk, int total_n_tiles, int& warps, bool& stream_lds)
+ {
+-    const int mr = m <= 2 ? 2 : m <= 4 ? 4 : 8;
+-    const size_t red = splitk ? (size_t) warps * 16 * mr * sizeof(float) : 0;
+-    return red + (size_t) m * k * sizeof(half) <= EXL3_GEMV_MRF_LDS_MAX;
++    if (splitk && m > 8 && warps > 8)
++        warps = 8;
++    const size_t full = exl3_gemv_mrf_smem_bytes(m, k, splitk, warps, false);
++    const bool want_stream = exl3_gemv_mrf_stream_enabled() &&
++                             (full > exl3_gemv_mrf_stream_thresh(splitk, total_n_tiles)) &&
++                             (!splitk || (k / 128) >= 4);
++    if (want_stream)
++    {
++        int w = warps;
++        if (splitk)
++        {
++            while (w > 4 && ((k / 128) < w || exl3_gemv_mrf_smem_bytes(m, k, true, w, true) > EXL3_GEMV_MRF_LDS_MAX))
++                w >>= 1;
++        }
++        if (exl3_gemv_mrf_smem_bytes(m, k, splitk, w, true) <= EXL3_GEMV_MRF_LDS_MAX)
++        {
++            warps = w;
++            stream_lds = true;
++            return true;
++        }
++    }
++    if (full <= EXL3_GEMV_MRF_LDS_MAX)
++    {
++        stream_lds = false;
++        return true;
++    }
++    return false;
+ }
+ 
+ bool exl3_gemv_mr_fused_supported(int m, int k, int n, int K, bool mcg, bool mul1)
+ {
+     if (!(m >= 2 && m <= EXL3_GEMV_MRF_MAX_M && K >= 1 && K <= 8 && (mcg != mul1) && k % 128 == 0 && n % 128 == 0))
+         return false;
+-    // worst case over the split-K decision: 16 warps
+-    return exl3_gemv_mrf_lds_ok(m, k, true, 16);
++    const int n_tiles = n / 16;
++    const int k_tiles = k / 16;
++    const bool splitk = exl3_gemv_splitk_enabled() && n_tiles <= EXL3_GEMV_SPLITK_MAX_TILES;
++    int warps = splitk ? exl3_gemv_splitk_warps(k_tiles, n_tiles, 1) : 4;
++    bool stream_lds = false;
++    return exl3_gemv_mrf_pick(m, k, splitk, n_tiles, warps, stream_lds);
+ }
+ 
+ bool exl3_gemv_mr_fused
+ (
+     const at::Tensor& A,                    // [m, k] fp16, shared input
+-    const std::vector<at::Tensor>& B,       // G trellises (1..4), equal K / k / n
+-    at::Tensor& C,                          // [m, >= G*n]; group i -> columns [i*n, (i+1)*n)
++    const std::vector<at::Tensor>& B,       // G trellises (1..4), equal K / k, any n_i % 128 == 0
++    at::Tensor& C,                          // [m, >= sum(n_i)]; group i -> contiguous columns
+     const std::vector<at::Tensor>& suh,
+     const std::vector<at::Tensor>& svh,
+     int K,
+     bool mcg,
+     bool mul1,
+     int bszm_for_warps,
+-    at::Tensor& counters                    // int32, >= G * n / 128, zero-initialised once
++    at::Tensor& counters                    // int32, >= sum(n_i) / 128, zero-initialised once
+ )
+ {
+     const int groups = (int) B.size();
+@@ -628,39 +1034,65 @@ bool exl3_gemv_mr_fused
+     const int m = A.numel() / k;
+     if (groups < 1 || groups > EXL3_GEMV_MRG_MAX || (int) suh.size() != groups || (int) svh.size() != groups)
+         return false;
+-    const int n = svh[0].size(0);
+-    if (!exl3_gemv_mr_fused_supported(m, k, n, K, mcg, mul1)) return false;
+-    TORCH_CHECK(C.size(-1) >= groups * n, "exl3_gemv_mr_fused: output narrower than groups * n");
++    if (!(m >= 2 && m <= EXL3_GEMV_MRF_MAX_M && K >= 1 && K <= 8 && (mcg != mul1) && k % 128 == 0))
++        return false;
++
++    int total_n = 0;
++    bool same_n = true;
++    const int n0 = (int) svh[0].size(0);
++    for (int i = 0; i < groups; ++i)
++    {
++        const int ni = (int) svh[i].size(0);
++        if (ni <= 0 || ni % 128 != 0)
++            return false;
++        if (ni != n0) same_n = false;
++        total_n += ni;
++    }
++
++    TORCH_CHECK(C.size(-1) >= total_n, "exl3_gemv_mr_fused: output narrower than sum(n_i)");
+     TORCH_CHECK(A.is_contiguous() && C.stride(-1) == 1, "exl3_gemv_mr_fused: contiguous A, unit-stride C rows");
+     TORCH_CHECK(A.scalar_type() == at::kHalf && C.scalar_type() == at::kHalf, "exl3_gemv_mr_fused: fp16 only");
+     TORCH_CHECK(counters.scalar_type() == at::kInt && counters.is_contiguous()
+-                && counters.numel() >= (int64_t) groups * (n / 128), "exl3_gemv_mr_fused: counters too small");
++                && counters.numel() >= (int64_t) (total_n / 128), "exl3_gemv_mr_fused: counters too small");
+     const at::cuda::OptionalCUDAGuard device_guard(A.device());
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+-    const int ldc = C.dim() >= 2 ? (int) C.stride(-2) : n;
++    const int ldc = C.dim() >= 2 ? (int) C.stride(-2) : total_n;
++
++    // Homogeneous groups keep the m == 1 GEMV's exact split-K decision and wave count (bitwise equal).
++    // Heterogeneous groups base split-K on total_n_tiles so large+small (e.g. lm_head) share one launch.
++    const int k_tiles = k / 16;
++    const int ref_n_tiles = same_n ? (n0 / 16) : (total_n / 16);
++    const bool splitk = exl3_gemv_splitk_enabled() && ref_n_tiles <= EXL3_GEMV_SPLITK_MAX_TILES;
++    int warps = splitk ? exl3_gemv_splitk_warps(k_tiles, ref_n_tiles, same_n ? bszm_for_warps : 1) : 4;
++    bool stream_lds = false;
++    if (!exl3_gemv_mrf_pick(m, k, splitk, total_n / 16, warps, stream_lds)) return false;
+ 
+     Exl3MrGroups g {};
++    g.n_groups = groups;
++    int col_off = 0;
++    int blk_acc = 0;
+     for (int i = 0; i < groups; ++i)
+     {
+-        TORCH_CHECK(B[i].size(0) * 16 == k && B[i].size(1) * 16 == n && B[i].size(2) == 16 * K,
++        const int ni = (int) svh[i].size(0);
++        const int nt = ni / 16;
++        TORCH_CHECK(B[i].size(0) * 16 == k && B[i].size(1) * 16 == ni && B[i].size(2) == 16 * K,
+                     "exl3_gemv_mr_fused: trellis shape");
+-        TORCH_CHECK(svh[i].size(0) == n, "exl3_gemv_mr_fused: groups must share n");
+         g.B[i] = (const uint16_t*) B[i].data_ptr();
+         g.Ah[i] = nullptr;
+-        g.C[i] = (half*) C.data_ptr() + (size_t) i * n;
++        g.C[i] = (half*) C.data_ptr() + (size_t) col_off;
+         g.suh[i] = (const half*) suh[i].data_ptr();
+         g.svh[i] = (const half*) svh[i].data_ptr();
++        g.size_n[i] = ni;
++        g.blk_off[i] = blk_acc;
++        g.ctr_off[i] = col_off / 128;
++        col_off += ni;
++        // ni % 128 == 0 => nt % 8 == 0 => nt % 4 == 0
++        blk_acc += splitk ? nt : (nt / 4);
+     }
+ 
+-    // the m == 1 GEMV's split-K decision and wave count, so every row stays bitwise equal to it
+-    const int n_tiles = n / 16;
+-    const int k_tiles = k / 16;
+-    const bool splitk = exl3_gemv_splitk_enabled() && n_tiles <= EXL3_GEMV_SPLITK_MAX_TILES;
+-    const int warps = splitk ? exl3_gemv_splitk_warps(k_tiles, n_tiles, bszm_for_warps) : 4;
+-    if (!exl3_gemv_mrf_lds_ok(m, k, splitk, warps)) return false;
+     const half* Ap = (const half*) A.data_ptr();
+     int* cp = (int*) counters.data_ptr();
+-    if (mcg) launch_mrf_k<1>(K, splitk, warps, n_tiles, groups, g, Ap, k, n, m, ldc, cp, stream);
+-    else     launch_mrf_k<2>(K, splitk, warps, n_tiles, groups, g, Ap, k, n, m, ldc, cp, stream);
++    if (mcg) launch_mrf_k<1>(K, splitk, stream_lds, warps, blk_acc, g, Ap, k, m, ldc, cp, stream);
++    else     launch_mrf_k<2>(K, splitk, stream_lds, warps, blk_acc, g, Ap, k, m, ldc, cp, stream);
+     return true;
+ }
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_rdna.hip b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_rdna.hip
+index fb3d418..28d1a7c 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_rdna.hip
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_rdna.hip
+@@ -269,18 +269,18 @@ static void exl3_gemv_rdna_launch
+     int warps_per_block = exl3_gemv_rdna_warps(n_tiles, k_blocks);
+     int num_blocks = (n_tiles + warps_per_block - 1) / warps_per_block;
+ 
++    const bool lds_core = exl3_gemv_lds_core();
++
+     // Single source for the LDS figure -- see exl3_gemv_kernel_rdna.hip.h
+-    size_t shared_mem_size = exl3_gemv_smem_bytes(warps_per_block);
++    size_t shared_mem_size = lds_core ? exl3_gemv_smem_bytes(warps_per_block) : 0;
+ 
+     if (splitk)
+     {
+         warps_per_block = exl3_gemv_splitk_warps(k_blocks, n_tiles, 1);
+         num_blocks = n_tiles;
+-        shared_mem_size = exl3_gemv_smem_bytes_splitk(warps_per_block);
++        shared_mem_size = exl3_gemv_smem_bytes_splitk(warps_per_block, lds_core);
+     }
+ 
+-    const bool lds_core = exl3_gemv_lds_core();
+-
+     // candidate 0008: output-transform-fused launch (counters per 128-group)
+     bool fused_had = svh_ptr && exl3_gemv_fused_had_enabled();
+     int* had_counters = nullptr;
+@@ -776,7 +776,9 @@ void exl3_gemv_graph_dot_kernel_splitk
+     constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
+     half* sh_b_dq = (half*) shared_mem;
+     uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
+-    float* sh_red = (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16);
++    float* sh_red = lds_core
++        ? (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16)
++        : (float*) shared_mem;
+     half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
+     uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+ 
+@@ -890,18 +892,17 @@ bool exl3_gemv_graph_try_launch
+         int k_blocks = size_k / 16;
+         bool splitk = exl3_gemv_splitk_enabled() && n_tiles <= EXL3_GEMV_SPLITK_MAX_TILES;
+ 
++        const bool lds_core = exl3_gemv_lds_core();
+         int warps_per_block = exl3_gemv_rdna_warps(n_tiles, k_blocks);
+         int num_blocks = (n_tiles + warps_per_block - 1) / warps_per_block;
+-        size_t smem = exl3_gemv_smem_bytes(warps_per_block);
++        size_t smem = lds_core ? exl3_gemv_smem_bytes(warps_per_block) : 0;
+         if (splitk)
+         {
+             warps_per_block = exl3_gemv_splitk_warps(k_blocks, n_tiles, 1);
+             num_blocks = n_tiles;
+-            smem = exl3_gemv_smem_bytes_splitk(warps_per_block);
++            smem = exl3_gemv_smem_bytes_splitk(warps_per_block, lds_core);
+         }
+ 
+-        const bool lds_core = exl3_gemv_lds_core();
+-
+         #define LAUNCH_GGEMV_WAVES_K(bits_val, codebook, warps, kernel_name) \
+             if (c_fp32) { \
+                 hipLaunchKernelGGL( \
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip b/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip
+index 08e3be0..0589044 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip
+@@ -66,6 +66,7 @@
+ // =============================================================================
+ 
+ #include <cuda_fp16.h>
++#include <ATen/Tensor.h>
+ #include <c10/cuda/CUDAGuard.h>
+ #include <ATen/cuda/CUDAContext.h>
+ #include "../../util.h"
+@@ -398,7 +399,9 @@ void exl3_mgemv_dot_kernel_splitk
+     constexpr int SH_STRIDE = EXL3_GEMV_SH_STRIDE;
+     half* sh_b_dq = (half*) shared_mem;
+     uint16_t* sh_b_quant = (uint16_t*) (sh_b_dq + WARPS_PER_BLOCK * 16 * SH_STRIDE);
+-    float* sh_red = (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16);
++    float* sh_red = lds_core
++        ? (float*) (sh_b_quant + WARPS_PER_BLOCK * EXL3_GEMV_SH_QUANT_U16)
++        : (float*) shared_mem;
+     half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
+     uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+ 
+@@ -688,8 +691,9 @@ bool exl3_mgemv_try_launch
+     // exllamav3's own graph patching (its recorded sites are this prologue kernel's arguments)
+     const int n_tiles_fh = size_n / 16;
+     const bool splitk_fh = exl3_gemv_splitk_enabled() && n_tiles_fh <= EXL3_GEMV_SPLITK_MAX_TILES;
++    const bool lds_core_fh = exl3_gemv_lds_core();
+     const int warps_fh = splitk_fh ? exl3_gemv_splitk_warps(size_k / 16, n_tiles_fh, bszm) : EXL3_MGEMV_WARPS;
+-    const size_t smem_fh = exl3_gemv_smem_bytes_splitk(warps_fh) + (size_t) size_k * sizeof(half);
++    const size_t smem_fh = exl3_gemv_smem_bytes_splitk(warps_fh, lds_core_fh) + (size_t) size_k * sizeof(half);
+     static const bool fused_had_in_env = []() {
+         const char* env = std::getenv("EXL3_MGEMV_FUSED_HAD_IN");
+         return !(env && env[0] == '0');
+@@ -752,8 +756,8 @@ bool exl3_mgemv_try_launch
+ 
+         dim3 grid(splitk ? n_tiles : CEIL_DIVIDE(n_tiles, warps), bszm);
+         dim3 block(warps * 32);
+-        size_t smem = splitk ? exl3_gemv_smem_bytes_splitk(warps)
+-                             : exl3_gemv_smem_bytes(warps);
++        size_t smem = splitk ? exl3_gemv_smem_bytes_splitk(warps, lds_core)
++                             : (lds_core ? exl3_gemv_smem_bytes(warps) : 0);
+ 
+         #define LAUNCH_MGEMV_FP(bits_val, codebook, warps_val, kernel_name) \
+             if (c_fp32) { \
+@@ -879,3 +883,1315 @@ bool exl3_mgemv_try_launch
+ 
+     return true;
+ }
++
++// =============================================================================
++// Deduplicated multi-token MoE GEMV (exl3_mgemv_dedup): 2 <= T <= 8 tokens.
++// Each unique active expert's trellis is loaded from DRAM ONCE and dotted
++// against all 1..T tokens that selected it, writing straight into the original
++// [S, N] (or [2*S, N] gate+up) slot layout. Empty deduplicated groups (u_cnt==0)
++// exit immediately. Fixed grid -> 100% HIP-graph safe, zero host syncs.
++// =============================================================================
++
++__global__
++__launch_bounds__(256)
++void exl3_mgemv_dedup_had_in_kernel
++(
++    const half* __restrict__ A,
++    const uintptr_t* __restrict__ suh_list,
++    half* __restrict__ A_had,
++    const int64_t* __restrict__ flat_ids,
++    const int size_k,
++    const int S,
++    const int S_y,
++    const int top_k,
++    const bool dual_gu
++)
++{
++    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
++    const int k_chunks = size_k / 128;
++    const int y = warp_id / k_chunks;
++    const int seg = warp_id % k_chunks;
++    if (y >= S_y) return;
++
++    const int64_t mat_idx = flat_ids[y];
++    const half* suh = (const half*) suh_list[mat_idx];
++    const int slot = (dual_gu && y >= S) ? (y - S) : y;
++    const int in_row = dual_gu ? (slot / top_k) : y;
++    had_hf_r_128_inner<true, false>(
++        A + (int64_t) in_row * size_k + seg * 128,
++        A_had + (int64_t) y * size_k + seg * 128,
++        suh + seg * 128,
++        0.088388347648f
++    );
++}
++
++template <int bits, bool c_fp32, int cb, int WARPS, int MR>
++__global__
++__launch_bounds__(WARPS * 32)
++__attribute__((amdgpu_flat_work_group_size(WARPS * 32, WARPS * 32)))
++void exl3_mgemv_dedup_dot_kernel_splitk
++(
++    const half* __restrict__ A_had,
++    const uintptr_t* __restrict__ B_list,
++    void* __restrict__ C,
++    const int64_t* __restrict__ u_exp,
++    const int* __restrict__ u_cnt,
++    const int* __restrict__ u_out_idx,
++    const int size_k,
++    const int size_n,
++    const int S,
++    const int T_stride,
++    const int E_stride
++)
++{
++    const int y = blockIdx.y;
++    const bool is_up = y >= S;
++    const int u = is_up ? (y - S) : y;
++    const int cnt = __builtin_amdgcn_readfirstlane(u_cnt[u]);
++    if (cnt <= 0) return;  // whole block exits together
++
++    const int warp_id = __builtin_amdgcn_readfirstlane(threadIdx.x / 32);
++    const int lane = threadIdx.x % 32;
++    const int tile_n = blockIdx.x;
++    const int n_tiles = size_n / 16;
++    const int64_t mat_idx = u_exp[u] + (is_up ? E_stride : 0);
++    const uint16_t* B = (const uint16_t*) B_list[mat_idx];
++    const int slot_off = is_up ? S : 0;
++
++    extern __shared__ __align__(16) char dedup_smem[];
++    float* sh_red = (float*) dedup_smem;
++
++    const int num_k_tiles = size_k / 16;
++    const int chunk = (num_k_tiles + WARPS - 1) / WARPS;
++    const int kb0 = warp_id * chunk;
++    const int kb1 = kb0 + chunk < num_k_tiles ? kb0 + chunk : num_k_tiles;
++
++    if (cnt == 1)
++    {
++        const int slot0 = u_out_idx[u * T_stride] + slot_off;
++        float accum = 0.0f;
++        if (kb0 < kb1)
++            accum = exl3_gemv_dot_tile_direct<bits, cb, false>(
++                A_had + (int64_t) slot0 * size_k, B, n_tiles, tile_n, lane, kb0, kb1);
++        if (lane < 16) sh_red[warp_id * 16 + lane] = accum;
++        __syncthreads();
++        if (warp_id == 0 && lane < 16)
++        {
++            float total = 0.0f;
++            #pragma unroll
++            for (int w = 0; w < WARPS; ++w) total += sh_red[w * 16 + lane];
++            const int64_t out_idx = (int64_t) slot0 * size_n + tile_n * 16 + lane;
++            if constexpr (c_fp32) ((float*) C)[out_idx] = total;
++            else                  ((half*) C)[out_idx] = __float2half(total);
++        }
++        return;
++    }
++
++    int slots[MR];
++    const int slot0 = u_out_idx[u * T_stride] + slot_off;
++    #pragma unroll
++    for (int r = 0; r < MR; ++r)
++        slots[r] = (r < cnt) ? (u_out_idx[u * T_stride + r] + slot_off) : slot0;
++
++    constexpr int tile_elements = 16 * bits;
++    const int r0 = (lane & 3) * 2;
++    const uint32_t a_lane01 = ((uint32_t) r0 >> 1) * 4u;
++    const uint32_t a_lane89 = (((uint32_t) r0 >> 1) + 4u) * 4u;
++    const uint32_t tile_bytes = (uint32_t) tile_elements * 2u;
++
++    Exl3BufWords bw { exl3_make_rsrc(B), 0u };
++    float accA[MR], accB[MR];
++    #pragma unroll
++    for (int r = 0; r < MR; ++r) { accA[r] = 0.0f; accB[r] = 0.0f; }
++
++    if (cnt == 2)
++    {
++        const __amdgpu_buffer_rsrc_t ar0 = exl3_make_rsrc(A_had + (int64_t) slots[0] * size_k);
++        const __amdgpu_buffer_rsrc_t ar1 = exl3_make_rsrc(A_had + (int64_t) slots[1] * size_k);
++        int k_cur = kb0;
++#if EXL3_GEMV_PREFETCH
++        {
++            constexpr int NW = (bits <= 4) ? 2 : (bits == 7 ? 8 : 4);
++            constexpr int U = (NW <= 4) ? 4 : 2;
++            const int groups = (kb1 - k_cur) / U;
++            uint32_t wa[U * NW], wb[U * NW];
++
++            auto load_group = [&](int k0, uint32_t* dst)
++            {
++                #pragma unroll
++                for (int u = 0; u < U; ++u)
++                {
++                    const uint32_t k_tile = (uint32_t) (k0 + u);
++                    Exl3BufWords b { bw.rsrc, (k_tile * (uint32_t) n_tiles + (uint32_t) tile_n) * tile_bytes };
++                    int c = 0;
++                    FragB f0, f1;
++                    dq_dispatch<bits, cb>(Exl3WordRec { b, dst + u * NW, &c }, lane << 3, f0, f1);
++                }
++            };
++
++            auto compute_group = [&](int k0, const uint32_t* src)
++            {
++                #pragma unroll
++                for (int u = 0; u < U; ++u)
++                {
++                    const uint32_t a_soff = (uint32_t) (k0 + u) * 32u;
++                    int c = 0;
++                    FragB frag0, frag1;
++                    dq_dispatch<bits, cb>(Exl3WordSeq { src + u * NW, &c }, lane << 3, frag0, frag1);
++                    half2_uint32 u00(__builtin_amdgcn_raw_buffer_load_b32(ar0, a_lane01, a_soff, 0));
++                    half2_uint32 u01(__builtin_amdgcn_raw_buffer_load_b32(ar0, a_lane89, a_soff, 0));
++                    half2_uint32 u10(__builtin_amdgcn_raw_buffer_load_b32(ar1, a_lane01, a_soff, 0));
++                    half2_uint32 u11(__builtin_amdgcn_raw_buffer_load_b32(ar1, a_lane89, a_soff, 0));
++                    accA[0] = __builtin_amdgcn_fdot2(u00.as_half2, frag0[0], accA[0], false);
++                    accA[0] = __builtin_amdgcn_fdot2(u01.as_half2, frag0[1], accA[0], false);
++                    accB[0] = __builtin_amdgcn_fdot2(u00.as_half2, frag1[0], accB[0], false);
++                    accB[0] = __builtin_amdgcn_fdot2(u01.as_half2, frag1[1], accB[0], false);
++                    accA[1] = __builtin_amdgcn_fdot2(u10.as_half2, frag0[0], accA[1], false);
++                    accA[1] = __builtin_amdgcn_fdot2(u11.as_half2, frag0[1], accA[1], false);
++                    accB[1] = __builtin_amdgcn_fdot2(u10.as_half2, frag1[0], accB[1], false);
++                    accB[1] = __builtin_amdgcn_fdot2(u11.as_half2, frag1[1], accB[1], false);
++                }
++            };
++
++            if (groups > 0) load_group(k_cur, wa);
++            int g = 0;
++            for (; g + 2 <= groups; g += 2)
++            {
++                const int k0 = k_cur + g * U;
++                load_group(k0 + U, wb);
++                compute_group(k0, wa);
++                if (g + 2 < groups) load_group(k0 + 2 * U, wa);
++                compute_group(k0 + U, wb);
++            }
++            if (g < groups) compute_group(k_cur + g * U, wa);
++            k_cur += groups * U;
++        }
++#endif
++        #pragma unroll 2
++        for (int k_tile = k_cur; k_tile < kb1; ++k_tile)
++        {
++            bw.soff = ((uint32_t) k_tile * (uint32_t) n_tiles + (uint32_t) tile_n) * tile_bytes;
++            FragB frag0, frag1;
++            dq_dispatch<bits, cb>(bw, lane << 3, frag0, frag1);
++            const uint32_t a_soff = (uint32_t) k_tile * 32u;
++
++            half2_uint32 u00(__builtin_amdgcn_raw_buffer_load_b32(ar0, a_lane01, a_soff, 0));
++            half2_uint32 u01(__builtin_amdgcn_raw_buffer_load_b32(ar0, a_lane89, a_soff, 0));
++            accA[0] = __builtin_amdgcn_fdot2(u00.as_half2, frag0[0], accA[0], false);
++            accA[0] = __builtin_amdgcn_fdot2(u01.as_half2, frag0[1], accA[0], false);
++            accB[0] = __builtin_amdgcn_fdot2(u00.as_half2, frag1[0], accB[0], false);
++            accB[0] = __builtin_amdgcn_fdot2(u01.as_half2, frag1[1], accB[0], false);
++
++            half2_uint32 u10(__builtin_amdgcn_raw_buffer_load_b32(ar1, a_lane01, a_soff, 0));
++            half2_uint32 u11(__builtin_amdgcn_raw_buffer_load_b32(ar1, a_lane89, a_soff, 0));
++            accA[1] = __builtin_amdgcn_fdot2(u10.as_half2, frag0[0], accA[1], false);
++            accA[1] = __builtin_amdgcn_fdot2(u11.as_half2, frag0[1], accA[1], false);
++            accB[1] = __builtin_amdgcn_fdot2(u10.as_half2, frag1[0], accB[1], false);
++            accB[1] = __builtin_amdgcn_fdot2(u11.as_half2, frag1[1], accB[1], false);
++        }
++    }
++    else
++    {
++        __amdgpu_buffer_rsrc_t ar[MR];
++        #pragma unroll
++        for (int r = 0; r < MR; ++r)
++            ar[r] = exl3_make_rsrc(A_had + (int64_t) slots[r] * size_k);
++
++        int k_cur = kb0;
++#if EXL3_GEMV_PREFETCH
++        {
++            constexpr int NW = (bits <= 4) ? 2 : (bits == 7 ? 8 : 4);
++            constexpr int U = (NW * 8 + 2 * MR <= 48) ? 4 : 2;
++            const int groups = (kb1 - k_cur) / U;
++            uint32_t wa[U * NW], wb[U * NW];
++
++            auto load_group = [&](int k0, uint32_t* dst)
++            {
++                #pragma unroll
++                for (int u = 0; u < U; ++u)
++                {
++                    const uint32_t k_tile = (uint32_t) (k0 + u);
++                    Exl3BufWords b { bw.rsrc, (k_tile * (uint32_t) n_tiles + (uint32_t) tile_n) * tile_bytes };
++                    int c = 0;
++                    FragB f0, f1;
++                    dq_dispatch<bits, cb>(Exl3WordRec { b, dst + u * NW, &c }, lane << 3, f0, f1);
++                }
++            };
++
++            auto compute_group = [&](int k0, const uint32_t* src)
++            {
++                #pragma unroll
++                for (int u = 0; u < U; ++u)
++                {
++                    const uint32_t a_soff = (uint32_t) (k0 + u) * 32u;
++                    int c = 0;
++                    FragB frag0, frag1;
++                    dq_dispatch<bits, cb>(Exl3WordSeq { src + u * NW, &c }, lane << 3, frag0, frag1);
++                    #pragma unroll
++                    for (int r = 0; r < MR; ++r)
++                    {
++                        if (r < cnt)
++                        {
++                            half2_uint32 a01u(__builtin_amdgcn_raw_buffer_load_b32(ar[r], a_lane01, a_soff, 0));
++                            half2_uint32 a89u(__builtin_amdgcn_raw_buffer_load_b32(ar[r], a_lane89, a_soff, 0));
++                            accA[r] = __builtin_amdgcn_fdot2(a01u.as_half2, frag0[0], accA[r], false);
++                            accA[r] = __builtin_amdgcn_fdot2(a89u.as_half2, frag0[1], accA[r], false);
++                            accB[r] = __builtin_amdgcn_fdot2(a01u.as_half2, frag1[0], accB[r], false);
++                            accB[r] = __builtin_amdgcn_fdot2(a89u.as_half2, frag1[1], accB[r], false);
++                        }
++                    }
++                }
++            };
++
++            if (groups > 0) load_group(k_cur, wa);
++            int g = 0;
++            for (; g + 2 <= groups; g += 2)
++            {
++                const int k0 = k_cur + g * U;
++                load_group(k0 + U, wb);
++                compute_group(k0, wa);
++                if (g + 2 < groups) load_group(k0 + 2 * U, wa);
++                compute_group(k0 + U, wb);
++            }
++            if (g < groups) compute_group(k_cur + g * U, wa);
++            k_cur += groups * U;
++        }
++#endif
++        #pragma unroll 2
++        for (int k_tile = k_cur; k_tile < kb1; ++k_tile)
++        {
++            bw.soff = ((uint32_t) k_tile * (uint32_t) n_tiles + (uint32_t) tile_n) * tile_bytes;
++            FragB frag0, frag1;
++            dq_dispatch<bits, cb>(bw, lane << 3, frag0, frag1);
++            const uint32_t a_soff = (uint32_t) k_tile * 32u;
++
++            #pragma unroll
++            for (int r = 0; r < MR; ++r)
++            {
++                if (r < cnt)
++                {
++                    half2_uint32 a01u(__builtin_amdgcn_raw_buffer_load_b32(ar[r], a_lane01, a_soff, 0));
++                    half2_uint32 a89u(__builtin_amdgcn_raw_buffer_load_b32(ar[r], a_lane89, a_soff, 0));
++                    accA[r] = __builtin_amdgcn_fdot2(a01u.as_half2, frag0[0], accA[r], false);
++                    accA[r] = __builtin_amdgcn_fdot2(a89u.as_half2, frag0[1], accA[r], false);
++                    accB[r] = __builtin_amdgcn_fdot2(a01u.as_half2, frag1[0], accB[r], false);
++                    accB[r] = __builtin_amdgcn_fdot2(a89u.as_half2, frag1[1], accB[r], false);
++                }
++            }
++        }
++    }
++
++    #pragma unroll
++    for (int r = 0; r < MR; ++r)
++    {
++        if (r < cnt)
++        {
++            float a = accA[r], b = accB[r];
++            a += __shfl_xor(a, 1, 32);
++            a += __shfl_xor(a, 2, 32);
++            b += __shfl_xor(b, 1, 32);
++            b += __shfl_xor(b, 2, 32);
++            float vA = __shfl(a, (lane & 7) * 4, 32);
++            float vB = __shfl(b, (lane & 7) * 4, 32);
++            float val = (lane & 8) ? vB : vA;
++            if (lane < 16) sh_red[(r * WARPS + warp_id) * 16 + lane] = val;
++        }
++    }
++    __syncthreads();
++
++    if (lane < 16)
++    {
++        for (int r = warp_id; r < cnt && r < MR; r += WARPS)
++        {
++            float total = 0.0f;
++            #pragma unroll
++            for (int w = 0; w < WARPS; ++w) total += sh_red[(r * WARPS + w) * 16 + lane];
++            const int64_t out_idx = (int64_t) slots[r] * size_n + tile_n * 16 + lane;
++            if constexpr (c_fp32) ((float*) C)[out_idx] = total;
++            else                  ((half*) C)[out_idx] = __float2half(total);
++        }
++    }
++}
++
++template <bool c_fp32>
++__global__
++__launch_bounds__(256)
++void exl3_mgemv_dedup_had_out_kernel
++(
++    void* __restrict__ C,
++    const uintptr_t* __restrict__ svh_list,
++    const int64_t* __restrict__ flat_ids,
++    const int size_n,
++    const int S_y
++)
++{
++    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
++    const int n_chunks = size_n / 128;
++    const int y = warp_id / n_chunks;
++    const int seg = warp_id % n_chunks;
++    if (y >= S_y) return;
++
++    const int64_t mat_idx = flat_ids[y];
++    const half* svh = (const half*) svh_list[mat_idx];
++    const float scale = 0.088388347648f;
++    const int64_t offset = (int64_t) y * size_n + seg * 128;
++    if constexpr (c_fp32)
++        had_ff_r_128_inner<false, true>(((const float*) C) + offset, ((float*) C) + offset, svh + seg * 128, scale);
++    else
++        had_hf_r_128_inner<false, true>(((const half*) C) + offset, ((half*) C) + offset, svh + seg * 128, scale);
++}
++
++template <int bits, bool c_fp32, int cb, int MR>
++static void launch_mgemv_dedup_dot
++(
++    const half* A_had, const uintptr_t* B_list, void* C,
++    const int64_t* u_exp, const int* u_cnt, const int* u_out_idx,
++    int size_k, int size_n, int S, int S_y, int T_stride, int E_stride, cudaStream_t stream
++)
++{
++    constexpr int WARPS = 4;
++    const int n_tiles = size_n / 16;
++    const size_t smem = (size_t) WARPS * 16 * MR * sizeof(float);
++    hipLaunchKernelGGL(
++        (exl3_mgemv_dedup_dot_kernel_splitk<bits, c_fp32, cb, WARPS, MR>),
++        dim3(n_tiles, S_y), dim3(WARPS * 32), smem, stream,
++        A_had, B_list, C, u_exp, u_cnt, u_out_idx, size_k, size_n, S, T_stride, E_stride
++    );
++}
++
++template <int bits, int cb>
++static void launch_mgemv_dedup_cb
++(
++    bool c_fp32, int T_stride,
++    const half* A_had, const uintptr_t* B_list, void* C,
++    const int64_t* u_exp, const int* u_cnt, const int* u_out_idx,
++    int size_k, int size_n, int S, int S_y, int E_stride, cudaStream_t stream
++)
++{
++    if (T_stride <= 4)
++    {
++        if (c_fp32) launch_mgemv_dedup_dot<bits, true,  cb, 4>(A_had, B_list, C, u_exp, u_cnt, u_out_idx, size_k, size_n, S, S_y, T_stride, E_stride, stream);
++        else        launch_mgemv_dedup_dot<bits, false, cb, 4>(A_had, B_list, C, u_exp, u_cnt, u_out_idx, size_k, size_n, S, S_y, T_stride, E_stride, stream);
++    }
++    else if (T_stride <= 6)
++    {
++        if (c_fp32) launch_mgemv_dedup_dot<bits, true,  cb, 6>(A_had, B_list, C, u_exp, u_cnt, u_out_idx, size_k, size_n, S, S_y, T_stride, E_stride, stream);
++        else        launch_mgemv_dedup_dot<bits, false, cb, 6>(A_had, B_list, C, u_exp, u_cnt, u_out_idx, size_k, size_n, S, S_y, T_stride, E_stride, stream);
++    }
++    else
++    {
++        if (c_fp32) launch_mgemv_dedup_dot<bits, true,  cb, 8>(A_had, B_list, C, u_exp, u_cnt, u_out_idx, size_k, size_n, S, S_y, T_stride, E_stride, stream);
++        else        launch_mgemv_dedup_dot<bits, false, cb, 8>(A_had, B_list, C, u_exp, u_cnt, u_out_idx, size_k, size_n, S, S_y, T_stride, E_stride, stream);
++    }
++}
++
++template <int cb>
++static void launch_mgemv_dedup_k
++(
++    int K, bool c_fp32, int T_stride,
++    const half* A_had, const uintptr_t* B_list, void* C,
++    const int64_t* u_exp, const int* u_cnt, const int* u_out_idx,
++    int size_k, int size_n, int S, int S_y, int E_stride, cudaStream_t stream
++)
++{
++    switch (K)
++    {
++        case 1: launch_mgemv_dedup_cb<1, cb>(c_fp32, T_stride, A_had, B_list, C, u_exp, u_cnt, u_out_idx, size_k, size_n, S, S_y, E_stride, stream); break;
++        case 2: launch_mgemv_dedup_cb<2, cb>(c_fp32, T_stride, A_had, B_list, C, u_exp, u_cnt, u_out_idx, size_k, size_n, S, S_y, E_stride, stream); break;
++        case 3: launch_mgemv_dedup_cb<3, cb>(c_fp32, T_stride, A_had, B_list, C, u_exp, u_cnt, u_out_idx, size_k, size_n, S, S_y, E_stride, stream); break;
++        case 4: launch_mgemv_dedup_cb<4, cb>(c_fp32, T_stride, A_had, B_list, C, u_exp, u_cnt, u_out_idx, size_k, size_n, S, S_y, E_stride, stream); break;
++        case 5: launch_mgemv_dedup_cb<5, cb>(c_fp32, T_stride, A_had, B_list, C, u_exp, u_cnt, u_out_idx, size_k, size_n, S, S_y, E_stride, stream); break;
++        case 6: launch_mgemv_dedup_cb<6, cb>(c_fp32, T_stride, A_had, B_list, C, u_exp, u_cnt, u_out_idx, size_k, size_n, S, S_y, E_stride, stream); break;
++        case 7: launch_mgemv_dedup_cb<7, cb>(c_fp32, T_stride, A_had, B_list, C, u_exp, u_cnt, u_out_idx, size_k, size_n, S, S_y, E_stride, stream); break;
++        default: launch_mgemv_dedup_cb<8, cb>(c_fp32, T_stride, A_had, B_list, C, u_exp, u_cnt, u_out_idx, size_k, size_n, S, S_y, E_stride, stream); break;
++    }
++}
++
++bool exl3_mgemv_dedup
++(
++    const at::Tensor& A,
++    const at::Tensor& B_ptrs,
++    at::Tensor& C,
++    const at::Tensor& suh_ptrs,
++    at::Tensor& A_had,
++    const at::Tensor& svh_ptrs,
++    const at::Tensor& flat_ids,
++    const at::Tensor& u_exp,
++    const at::Tensor& u_cnt,
++    const at::Tensor& u_out_idx,
++    bool dual_gu,
++    int E_stride,
++    int top_k,
++    int K,
++    bool mcg,
++    bool mul1
++)
++{
++    if (!(K >= 1 && K <= 8 && (mcg != mul1) && top_k >= 1)) return false;
++    const int S = (int) u_exp.size(0);
++    const int T_stride = (int) u_out_idx.size(1);
++    const int S_y = dual_gu ? 2 * S : S;
++    const int size_k = (int) A.size(-1);
++    const int size_n = (int) C.size(-1);
++    if (!(S >= 1 && S_y <= 128 && T_stride >= 1 && T_stride <= 8 && size_k % 128 == 0 && size_n % 128 == 0))
++        return false;
++    const bool c_fp32 = (C.scalar_type() == at::kFloat);
++    if (!(A.scalar_type() == at::kHalf && A_had.scalar_type() == at::kHalf && (c_fp32 || C.scalar_type() == at::kHalf)))
++        return false;
++    TORCH_CHECK(A.is_contiguous() && A_had.is_contiguous() && C.is_contiguous(), "exl3_mgemv_dedup: contiguous A/A_had/C");
++    TORCH_CHECK(flat_ids.is_contiguous() && u_exp.is_contiguous() && u_cnt.is_contiguous() && u_out_idx.is_contiguous(),
++                "exl3_mgemv_dedup: contiguous dedup tables");
++
++    const at::cuda::OptionalCUDAGuard device_guard(A.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++
++    const half* Ap = (const half*) A.data_ptr();
++    half* Ahp = (half*) A_had.data_ptr();
++    void* Cp = C.data_ptr();
++    const uintptr_t* Bp = (const uintptr_t*) B_ptrs.data_ptr();
++    const uintptr_t* suhp = (const uintptr_t*) suh_ptrs.data_ptr();
++    const uintptr_t* svhp = (const uintptr_t*) svh_ptrs.data_ptr();
++    const int64_t* fip = (const int64_t*) flat_ids.data_ptr();
++    const int64_t* ep = (const int64_t*) u_exp.data_ptr();
++    const int* cp = (const int*) u_cnt.data_ptr();
++    const int* outp = (const int*) u_out_idx.data_ptr();
++
++    // 1. Input Hadamard (flat 1 warp per (slot, chunk) -- zero imbalance at T=8)
++    {
++        const int blocks = CEIL_DIVIDE(S_y * (size_k / 128) * 32, 256);
++        hipLaunchKernelGGL(
++            exl3_mgemv_dedup_had_in_kernel,
++            dim3(blocks), dim3(256), 0, stream,
++            Ap, suhp, Ahp, fip, size_k, S, S_y, top_k, dual_gu
++        );
++    }
++
++    // 2. Deduplicated weight-reusing split-K dot
++    if (mcg) launch_mgemv_dedup_k<1>(K, c_fp32, T_stride, Ahp, Bp, Cp, ep, cp, outp, size_k, size_n, S, S_y, E_stride, stream);
++    else     launch_mgemv_dedup_k<2>(K, c_fp32, T_stride, Ahp, Bp, Cp, ep, cp, outp, size_k, size_n, S, S_y, E_stride, stream);
++
++    // 3. Output Hadamard (flat 1 warp per (slot, chunk))
++    {
++        const int blocks = CEIL_DIVIDE(S_y * (size_n / 128) * 32, 256);
++        if (c_fp32)
++            hipLaunchKernelGGL(
++                exl3_mgemv_dedup_had_out_kernel<true>,
++                dim3(blocks), dim3(256), 0, stream,
++                Cp, svhp, fip, size_n, S_y
++            );
++        else
++            hipLaunchKernelGGL(
++                exl3_mgemv_dedup_had_out_kernel<false>,
++                dim3(blocks), dim3(256), 0, stream,
++                Cp, svhp, fip, size_n, S_y
++            );
++    }
++    return true;
++}
++
++// =============================================================================
++// Fused multi-token (2 <= T <= 8) shared + deduplicated routed MoE GEMV
++// (exl3_mgemv_dedup_shared):
++// Replaces 11 separate launches per MoE layer (shared gate_up/silu/down + routed
++// had_in/dot/had_out x2 + routed silu_mul) with 2 launches total:
++//   1. act=false (gate+up): shared gate, shared up, routed dedup gate, routed dedup up
++//   2. act=true  (down):    shared silu+down, routed dedup silu+down
++// Both input Hadamard (into LDS, overlapped with sh_red) and output Hadamard
++// (completion counters, 4 warps rotating rows in parallel) are fused.
++// Bitwise identical to unfused shared + routed MoE on every slot.
++// =============================================================================
++
++#define EXL3_DEDUP_SH_WARPS 4
++
++__device__ __forceinline__ half2 exl3_dedup_silu_h2(half2 x)
++{
++    half2 one = __float2half2_rn(1.0f);
++    half2 neg_x = __hneg2(x);
++    half2 e = h2exp(neg_x);
++    half2 sum = __hadd2(one, e);
++    half2 r = h2rcp(sum);
++    return __hmul2(x, r);
++}
++
++__device__ __forceinline__ half2 exl3_dedup_act_routed(half2 x2, half2 y2, const float act_limit)
++{
++    x2 = exl3_dedup_silu_h2(x2);
++    if (act_limit != 0.0f)
++    {
++        y2 = __hmax2(y2, __float2half2_rn(-act_limit));
++        y2 = __hmin2(y2, __float2half2_rn(act_limit));
++        x2 = __hmin2(x2, __float2half2_rn(act_limit));
++    }
++    return __hmul2(x2, y2);
++}
++
++__device__ __forceinline__ half2 exl3_dedup_act_shared(half2 g2, half2 u2)
++{
++    float2 g = __half22float2(g2);
++    float2 u = __half22float2(u2);
++    g.x = g.x / (1.0f + expf(-g.x));
++    g.y = g.y / (1.0f + expf(-g.y));
++    float2 a = __half22float2(__float22half2_rn(g));
++    a.x *= u.x;
++    a.y *= u.y;
++    return __float22half2_rn(a);
++}
++
++template <int MR>
++__device__ __forceinline__ void exl3_dedup_warp_reduce
++(
++    const float (&accA)[MR],
++    const float (&accB)[MR],
++    const int lane,
++    float (&out)[MR]
++)
++{
++    #pragma unroll
++    for (int r = 0; r < MR; ++r)
++    {
++        float a = accA[r], b = accB[r];
++        a += __shfl_xor(a, 1, 32);
++        a += __shfl_xor(a, 2, 32);
++        b += __shfl_xor(b, 1, 32);
++        b += __shfl_xor(b, 2, 32);
++        float vA = __shfl(a, (lane & 7) * 4, 32);
++        float vB = __shfl(b, (lane & 7) * 4, 32);
++        out[r] = (lane & 8) ? vB : vA;
++    }
++}
++
++template <int bits, int cb, int MR>
++__device__ __forceinline__ void exl3_dedup_dot_chunk_lds_mr
++(
++    const half* __restrict__ A_chunk,  // [cnt, 128] rotated chunk in LDS
++    const uint16_t* __restrict__ B,
++    const int n_tiles,
++    const int tile_n,
++    const int lane,
++    const int k_tile_base,
++    const int n_kt,
++    const int cnt,
++    float (&accA)[MR],
++    float (&accB)[MR]
++)
++{
++    constexpr int tile_elements = 16 * bits;
++    const int r0 = (lane & 3) * 2;
++    Exl3BufWords bw { exl3_make_rsrc(B), 0u };
++    const uint32_t tile_bytes = (uint32_t) tile_elements * 2u;
++
++    int lk_start = 0;
++#if EXL3_GEMV_PREFETCH
++    {
++        constexpr int NW = (bits <= 4) ? 2 : (bits == 7 ? 8 : 4);
++        constexpr int U = (NW * 8 + 2 * MR <= 48) ? 4 : 2;
++        const int groups = n_kt / U;
++        uint32_t wa[U * NW], wb[U * NW];
++
++        auto load_group = [&](int lk0, uint32_t* dst)
++        {
++            #pragma unroll
++            for (int u = 0; u < U; ++u)
++            {
++                const uint32_t k_tile = (uint32_t) (k_tile_base + lk0 + u);
++                Exl3BufWords b { bw.rsrc, (k_tile * (uint32_t) n_tiles + (uint32_t) tile_n) * tile_bytes };
++                int c = 0;
++                FragB f0, f1;
++                dq_dispatch<bits, cb>(Exl3WordRec { b, dst + u * NW, &c }, lane << 3, f0, f1);
++            }
++        };
++
++        auto compute_group = [&](int lk0, const uint32_t* src)
++        {
++            #pragma unroll
++            for (int u = 0; u < U; ++u)
++            {
++                const int lk = lk0 + u;
++                int c = 0;
++                FragB frag0, frag1;
++                dq_dispatch<bits, cb>(Exl3WordSeq { src + u * NW, &c }, lane << 3, frag0, frag1);
++                #pragma unroll
++                for (int r = 0; r < MR; ++r)
++                {
++                    const half2* a2 = reinterpret_cast<const half2*>(A_chunk + (size_t) (r < cnt ? r : 0) * 128) + lk * 8 + (r0 >> 1);
++                    const half2 a01 = a2[0];
++                    const half2 a89 = a2[4];
++                    accA[r] = __builtin_amdgcn_fdot2(a01, frag0[0], accA[r], false);
++                    accA[r] = __builtin_amdgcn_fdot2(a89, frag0[1], accA[r], false);
++                    accB[r] = __builtin_amdgcn_fdot2(a01, frag1[0], accB[r], false);
++                    accB[r] = __builtin_amdgcn_fdot2(a89, frag1[1], accB[r], false);
++                }
++            }
++        };
++
++        if (groups > 0) load_group(0, wa);
++        int g = 0;
++        for (; g + 2 <= groups; g += 2)
++        {
++            const int lk0 = g * U;
++            load_group(lk0 + U, wb);
++            compute_group(lk0, wa);
++            if (g + 2 < groups) load_group(lk0 + 2 * U, wa);
++            compute_group(lk0 + U, wb);
++        }
++        if (g < groups) compute_group(g * U, wa);
++        lk_start = groups * U;
++    }
++#endif
++
++    #pragma unroll 2
++    for (int lk = lk_start; lk < n_kt; ++lk)
++    {
++        const int k_tile = k_tile_base + lk;
++        bw.soff = ((uint32_t) k_tile * (uint32_t) n_tiles + (uint32_t) tile_n) * tile_bytes;
++        FragB frag0, frag1;
++        dq_dispatch<bits, cb>(bw, lane << 3, frag0, frag1);
++        #pragma unroll
++        for (int r = 0; r < MR; ++r)
++        {
++            const half2* a2 = reinterpret_cast<const half2*>(A_chunk + (size_t) (r < cnt ? r : 0) * 128) + lk * 8 + (r0 >> 1);
++            const half2 a01 = a2[0];
++            const half2 a89 = a2[4];
++            accA[r] = __builtin_amdgcn_fdot2(a01, frag0[0], accA[r], false);
++            accA[r] = __builtin_amdgcn_fdot2(a89, frag0[1], accA[r], false);
++            accB[r] = __builtin_amdgcn_fdot2(a01, frag1[0], accB[r], false);
++            accB[r] = __builtin_amdgcn_fdot2(a89, frag1[1], accB[r], false);
++        }
++    }
++}
++
++template <int bits, int cb, int MR>
++__device__ __forceinline__ void exl3_dedup_dot_lds_mr
++(
++    const half* __restrict__ A,        // [cnt, size_k] rotated input in LDS
++    const uint16_t* __restrict__ B,
++    const int n_tiles,
++    const int tile_n,
++    const int lane,
++    int kb_begin,
++    const int kb_end,
++    const int cnt,
++    const int size_k,
++    float (&out)[MR]
++)
++{
++    constexpr int tile_elements = 16 * bits;
++    const int r0 = (lane & 3) * 2;
++
++    float accA[MR], accB[MR];
++    #pragma unroll
++    for (int r = 0; r < MR; ++r) { accA[r] = 0.0f; accB[r] = 0.0f; }
++
++    Exl3BufWords bw { exl3_make_rsrc(B), 0u };
++    const uint32_t tile_bytes = (uint32_t) tile_elements * 2u;
++
++#if EXL3_GEMV_PREFETCH
++    {
++        constexpr int NW = (bits <= 4) ? 2 : (bits == 7 ? 8 : 4);
++        constexpr int U = (NW * 8 + 2 * MR <= 48) ? 4 : 2;
++        const int groups = (kb_end - kb_begin) / U;
++        uint32_t wa[U * NW], wb[U * NW];
++
++        auto load_group = [&](int k0, uint32_t* dst)
++        {
++            #pragma unroll
++            for (int u = 0; u < U; ++u)
++            {
++                const uint32_t k_tile = (uint32_t) (k0 + u);
++                Exl3BufWords b { bw.rsrc, (k_tile * (uint32_t) n_tiles + (uint32_t) tile_n) * tile_bytes };
++                int c = 0;
++                FragB f0, f1;
++                dq_dispatch<bits, cb>(Exl3WordRec { b, dst + u * NW, &c }, lane << 3, f0, f1);
++            }
++        };
++
++        auto compute_group = [&](int k0, const uint32_t* src)
++        {
++            #pragma unroll
++            for (int u = 0; u < U; ++u)
++            {
++                const int k_tile = k0 + u;
++                int c = 0;
++                FragB frag0, frag1;
++                dq_dispatch<bits, cb>(Exl3WordSeq { src + u * NW, &c }, lane << 3, frag0, frag1);
++                #pragma unroll
++                for (int r = 0; r < MR; ++r)
++                {
++                    const half2* a2 = reinterpret_cast<const half2*>(A + (size_t) (r < cnt ? r : 0) * size_k) + k_tile * 8 + (r0 >> 1);
++                    const half2 a01 = a2[0];
++                    const half2 a89 = a2[4];
++                    accA[r] = __builtin_amdgcn_fdot2(a01, frag0[0], accA[r], false);
++                    accA[r] = __builtin_amdgcn_fdot2(a89, frag0[1], accA[r], false);
++                    accB[r] = __builtin_amdgcn_fdot2(a01, frag1[0], accB[r], false);
++                    accB[r] = __builtin_amdgcn_fdot2(a89, frag1[1], accB[r], false);
++                }
++            }
++        };
++
++        if (groups > 0) load_group(kb_begin, wa);
++        int g = 0;
++        for (; g + 2 <= groups; g += 2)
++        {
++            const int k0 = kb_begin + g * U;
++            load_group(k0 + U, wb);
++            compute_group(k0, wa);
++            if (g + 2 < groups) load_group(k0 + 2 * U, wa);
++            compute_group(k0 + U, wb);
++        }
++        if (g < groups) compute_group(kb_begin + g * U, wa);
++        kb_begin += groups * U;
++    }
++#endif
++
++    #pragma unroll 2
++    for (int k_tile = kb_begin; k_tile < kb_end; ++k_tile)
++    {
++        bw.soff = ((uint32_t) k_tile * (uint32_t) n_tiles + (uint32_t) tile_n) * tile_bytes;
++        FragB frag0, frag1;
++        dq_dispatch<bits, cb>(bw, lane << 3, frag0, frag1);
++        #pragma unroll
++        for (int r = 0; r < MR; ++r)
++        {
++            const half2* a2 = reinterpret_cast<const half2*>(A + (size_t) (r < cnt ? r : 0) * size_k) + k_tile * 8 + (r0 >> 1);
++            const half2 a01 = a2[0];
++            const half2 a89 = a2[4];
++            accA[r] = __builtin_amdgcn_fdot2(a01, frag0[0], accA[r], false);
++            accA[r] = __builtin_amdgcn_fdot2(a89, frag0[1], accA[r], false);
++            accB[r] = __builtin_amdgcn_fdot2(a01, frag1[0], accB[r], false);
++            accB[r] = __builtin_amdgcn_fdot2(a89, frag1[1], accB[r], false);
++        }
++    }
++
++    #pragma unroll
++    for (int r = 0; r < MR; ++r)
++    {
++        float a = accA[r], b = accB[r];
++        a += __shfl_xor(a, 1, 32);
++        a += __shfl_xor(a, 2, 32);
++        b += __shfl_xor(b, 1, 32);
++        b += __shfl_xor(b, 2, 32);
++        float vA = __shfl(a, (lane & 7) * 4, 32);
++        float vB = __shfl(b, (lane & 7) * 4, 32);
++        out[r] = (lane & 8) ? vB : vA;
++    }
++}
++
++struct Exl3MoeDedupSharedArgs
++{
++    const half* A;
++    const half* A_s;
++    const int64_t* u_exp;
++    const int* u_cnt;
++    const int* u_slot;
++    const uintptr_t* B_r;
++    const uintptr_t* suh_r;
++    const uintptr_t* svh_r;
++    const uintptr_t* B_s;
++    const uintptr_t* suh_s;
++    const uintptr_t* svh_s;
++    void* C_r;
++    half* C_s;
++    int* counters;
++    int size_k;
++    int size_n;
++    int T;
++    int S;
++    int top_k;
++    int E_stride;
++    int n_s;
++    float act_limit;
++};
++
++template <int bits_r, int bits_s, int MR, bool ACT>
++__global__
++__launch_bounds__(EXL3_DEDUP_SH_WARPS * 32)
++__attribute__((amdgpu_flat_work_group_size(EXL3_DEDUP_SH_WARPS * 32, EXL3_DEDUP_SH_WARPS * 32)))
++void exl3_mgemv_dedup_shared_kernel(const Exl3MoeDedupSharedArgs p)
++{
++    constexpr int WARPS = EXL3_DEDUP_SH_WARPS;
++    constexpr int cb = 1; // mcg
++    const int y = blockIdx.y;
++    const int tile_n = blockIdx.x;
++    const bool is_shared = y < p.n_s;
++
++    int cnt;
++    int u = 0;
++    bool is_up = false;
++    if (is_shared)
++    {
++        cnt = p.T;
++    }
++    else
++    {
++        const int r_y = y - p.n_s;
++        is_up = (!ACT) && (r_y >= p.S);
++        u = is_up ? (r_y - p.S) : r_y;
++        cnt = __builtin_amdgcn_readfirstlane(p.u_cnt[u]);
++        if (cnt <= 0) return;
++    }
++
++    const int warp_id = __builtin_amdgcn_readfirstlane(threadIdx.x / 32);
++    const int lane = threadIdx.x % 32;
++    const int n_tiles = p.size_n / 16;
++
++    const uint16_t* B;
++    const half* suh;
++    const half* svh;
++    if (is_shared)
++    {
++        B   = (const uint16_t*) p.B_s[y];
++        suh = (const half*) p.suh_s[y];
++        svh = (const half*) p.svh_s[y];
++    }
++    else
++    {
++        const int64_t mat_idx = p.u_exp[u] + (is_up ? p.E_stride : 0);
++        B   = (const uint16_t*) p.B_r[mat_idx];
++        suh = (const half*) p.suh_r[mat_idx];
++        svh = (const half*) p.svh_r[mat_idx];
++    }
++
++    int in_rows[MR];
++    int out_slots[MR];
++    if (is_shared)
++    {
++        #pragma unroll
++        for (int r = 0; r < MR; ++r)
++        {
++            const int rr = (r < cnt) ? r : 0;
++            in_rows[r] = rr;
++            out_slots[r] = (!ACT) ? (y * p.T + rr) : rr;
++        }
++    }
++    else
++    {
++        const int slot_off = is_up ? p.S : 0;
++        const int raw0 = p.u_slot[u * p.T];
++        #pragma unroll
++        for (int r = 0; r < MR; ++r)
++        {
++            const int raw = (r < cnt) ? p.u_slot[u * p.T + r] : raw0;
++            out_slots[r] = raw + slot_off;
++            in_rows[r] = (!ACT) ? (raw / p.top_k) : raw;
++        }
++    }
++
++    extern __shared__ __align__(16) char dedup_sh_smem[];
++    half* sh_a = (half*) dedup_sh_smem;
++    float* sh_red = (float*) dedup_sh_smem;
++
++    const int num_chunks = p.size_k / 128;
++    const int num_k_tiles = p.size_k / 16;
++    const int k_chunk = (num_k_tiles + WARPS - 1) / WARPS;
++    const int kb0 = warp_id * k_chunk;
++    const int kb1 = kb0 + k_chunk < num_k_tiles ? kb0 + k_chunk : num_k_tiles;
++
++    if (cnt == 1)
++    {
++        // Fast 1-row path (~60% of unique routed experts; never shared since T >= 2)
++        if constexpr (ACT)
++        {
++            const half* g_ptr = p.A + (int64_t) in_rows[0] * p.size_k;
++            const half* u_ptr = p.A + (int64_t) (p.S + in_rows[0]) * p.size_k;
++            for (int c = warp_id; c < num_chunks; c += WARPS)
++            {
++                const int k_off = c * 128;
++                half4 vg = ((const half4*) (g_ptr + k_off))[lane];
++                half4 vu = ((const half4*) (u_ptr + k_off))[lane];
++                half4 sc = ((const half4*) (suh + k_off))[lane];
++                half4 v;
++                v.x = exl3_dedup_act_routed(vg.x, vu.x, p.act_limit);
++                v.y = exl3_dedup_act_routed(vg.y, vu.y, p.act_limit);
++                exl3_had_r_128_vals(v, sc, sh_a + k_off, lane, 0.088388347648f);
++            }
++        }
++        else
++        {
++            exl3_had_in_batched(p.A + (int64_t) in_rows[0] * p.size_k, sh_a, suh, num_chunks, p.size_k, warp_id, WARPS, lane);
++        }
++        __syncthreads();
++
++        float accum = 0.0f;
++        if (kb0 < kb1)
++            accum = exl3_gemv_dot_tile_direct<bits_r, cb, true>(sh_a, B, n_tiles, tile_n, lane, kb0, kb1);
++        __syncthreads();
++        if (lane < 16) sh_red[warp_id * 16 + lane] = accum;
++        __syncthreads();
++        if (warp_id == 0 && lane < 16)
++        {
++            float total = 0.0f;
++            #pragma unroll
++            for (int w = 0; w < WARPS; ++w) total += sh_red[w * 16 + lane];
++            const int64_t out_idx = (int64_t) out_slots[0] * p.size_n + tile_n * 16 + lane;
++            if constexpr (ACT) ((float*) p.C_r)[out_idx] = total;
++            else               ((half*)  p.C_r)[out_idx] = __float2half(total);
++        }
++    }
++    else
++    {
++        if constexpr (!ACT && MR >= 6)
++        {
++            // Streaming 128-element Hadamard chunks per warp for T >= 5 gate+up:
++            // cuts dynamic LDS from 20-32 KiB down to 5-8 KiB/block (4x higher CU occupancy),
++            // with zero __syncthreads() inside the K-loop and exact same k-tile order (bitwise identical).
++            const int c_per_warp = (num_chunks + WARPS - 1) / WARPS;
++            const int c0 = warp_id * c_per_warp;
++            const int c1 = c0 + c_per_warp < num_chunks ? c0 + c_per_warp : num_chunks;
++            half* my_sh_a = sh_a + (size_t) warp_id * cnt * 128;
++
++            float acc[MR];
++            #pragma unroll
++            for (int r = 0; r < MR; ++r) acc[r] = 0.0f;
++
++            if (cnt == 2)
++            {
++                float accA2[2] = {0.0f, 0.0f};
++                float accB2[2] = {0.0f, 0.0f};
++                for (int c = c0; c < c1; ++c)
++                {
++                    const int k_off = c * 128;
++                    const half4 sc = ((const half4*) (suh + k_off))[lane];
++                    const half4 v0 = ((const half4*) (p.A + (int64_t) in_rows[0] * p.size_k + k_off))[lane];
++                    const half4 v1 = ((const half4*) (p.A + (int64_t) in_rows[1] * p.size_k + k_off))[lane];
++                    exl3_had_r_128_vals(v0, sc, my_sh_a,       lane, 0.088388347648f);
++                    exl3_had_r_128_vals(v1, sc, my_sh_a + 128, lane, 0.088388347648f);
++                    if (is_shared)
++                        exl3_dedup_dot_chunk_lds_mr<bits_s, cb, 2>(my_sh_a, B, n_tiles, tile_n, lane, c * 8, 8, 2, accA2, accB2);
++                    else
++                        exl3_dedup_dot_chunk_lds_mr<bits_r, cb, 2>(my_sh_a, B, n_tiles, tile_n, lane, c * 8, 8, 2, accA2, accB2);
++                }
++                float acc2[2];
++                exl3_dedup_warp_reduce<2>(accA2, accB2, lane, acc2);
++                acc[0] = acc2[0];
++                acc[1] = acc2[1];
++            }
++            else
++            {
++                float accA[MR], accB[MR];
++                #pragma unroll
++                for (int r = 0; r < MR; ++r) { accA[r] = 0.0f; accB[r] = 0.0f; }
++                for (int c = c0; c < c1; ++c)
++                {
++                    const int k_off = c * 128;
++                    const half4 sc = ((const half4*) (suh + k_off))[lane];
++                    half4 v[MR];
++                    #pragma unroll
++                    for (int r = 0; r < MR; ++r)
++                        if (r < cnt) v[r] = ((const half4*) (p.A + (int64_t) in_rows[r] * p.size_k + k_off))[lane];
++                    #pragma unroll
++                    for (int r = 0; r < MR; ++r)
++                        if (r < cnt) exl3_had_r_128_vals(v[r], sc, my_sh_a + (size_t) r * 128, lane, 0.088388347648f);
++                    if (is_shared)
++                        exl3_dedup_dot_chunk_lds_mr<bits_s, cb, MR>(my_sh_a, B, n_tiles, tile_n, lane, c * 8, 8, cnt, accA, accB);
++                    else
++                        exl3_dedup_dot_chunk_lds_mr<bits_r, cb, MR>(my_sh_a, B, n_tiles, tile_n, lane, c * 8, 8, cnt, accA, accB);
++                }
++                exl3_dedup_warp_reduce<MR>(accA, accB, lane, acc);
++            }
++
++            // All warps done reading overlapped sh_a before writing sh_red
++            __syncthreads();
++            if (lane < 16)
++            {
++                #pragma unroll
++                for (int r = 0; r < MR; ++r)
++                    if (r < cnt) sh_red[(r * WARPS + warp_id) * 16 + lane] = acc[r];
++            }
++            __syncthreads();
++            if (lane < 16)
++            {
++                for (int r = warp_id; r < cnt && r < MR; r += WARPS)
++                {
++                    float total = 0.0f;
++                    #pragma unroll
++                    for (int w = 0; w < WARPS; ++w) total += sh_red[(r * WARPS + w) * 16 + lane];
++                    const int64_t out_idx = (int64_t) out_slots[r] * p.size_n + tile_n * 16 + lane;
++                    if (is_shared)
++                        p.C_s[out_idx] = __float2half(total);
++                    else
++                        ((half*) p.C_r)[out_idx] = __float2half(total);
++                }
++            }
++        }
++        else
++        {
++            // Non-streaming prologue (T <= 4 gate+up <= 16 KiB; all down <= 8 KiB): load suh ONCE per chunk
++            for (int c = warp_id; c < num_chunks; c += WARPS)
++            {
++                const int k_off = c * 128;
++                const half4 sc = ((const half4*) (suh + k_off))[lane];
++                if constexpr (ACT)
++                {
++                    half4 vg[MR], vu[MR];
++                    if (is_shared)
++                    {
++                        #pragma unroll
++                        for (int r = 0; r < MR; ++r)
++                            if (r < cnt)
++                            {
++                                vg[r] = ((const half4*) (p.A_s + (int64_t) r * p.size_k + k_off))[lane];
++                                vu[r] = ((const half4*) (p.A_s + (int64_t) (p.T + r) * p.size_k + k_off))[lane];
++                            }
++                        #pragma unroll
++                        for (int r = 0; r < MR; ++r)
++                            if (r < cnt)
++                            {
++                                half4 v;
++                                v.x = exl3_dedup_act_shared(vg[r].x, vu[r].x);
++                                v.y = exl3_dedup_act_shared(vg[r].y, vu[r].y);
++                                exl3_had_r_128_vals(v, sc, sh_a + (size_t) r * p.size_k + k_off, lane, 0.088388347648f);
++                            }
++                    }
++                    else
++                    {
++                        #pragma unroll
++                        for (int r = 0; r < MR; ++r)
++                            if (r < cnt)
++                            {
++                                vg[r] = ((const half4*) (p.A + (int64_t) in_rows[r] * p.size_k + k_off))[lane];
++                                vu[r] = ((const half4*) (p.A + (int64_t) (p.S + in_rows[r]) * p.size_k + k_off))[lane];
++                            }
++                        #pragma unroll
++                        for (int r = 0; r < MR; ++r)
++                            if (r < cnt)
++                            {
++                                half4 v;
++                                v.x = exl3_dedup_act_routed(vg[r].x, vu[r].x, p.act_limit);
++                                v.y = exl3_dedup_act_routed(vg[r].y, vu[r].y, p.act_limit);
++                                exl3_had_r_128_vals(v, sc, sh_a + (size_t) r * p.size_k + k_off, lane, 0.088388347648f);
++                            }
++                    }
++                }
++                else
++                {
++                    half4 v[MR];
++                    #pragma unroll
++                    for (int r = 0; r < MR; ++r)
++                        if (r < cnt) v[r] = ((const half4*) (p.A + (int64_t) in_rows[r] * p.size_k + k_off))[lane];
++                    #pragma unroll
++                    for (int r = 0; r < MR; ++r)
++                        if (r < cnt) exl3_had_r_128_vals(v[r], sc, sh_a + (size_t) r * p.size_k + k_off, lane, 0.088388347648f);
++                }
++            }
++            __syncthreads();
++
++            float acc[MR];
++            #pragma unroll
++            for (int r = 0; r < MR; ++r) acc[r] = 0.0f;
++
++            if (kb0 < kb1)
++            {
++                if (cnt == 2)
++                {
++                    float acc2[2];
++                    if (is_shared)
++                        exl3_dedup_dot_lds_mr<bits_s, cb, 2>(sh_a, B, n_tiles, tile_n, lane, kb0, kb1, 2, p.size_k, acc2);
++                    else
++                        exl3_dedup_dot_lds_mr<bits_r, cb, 2>(sh_a, B, n_tiles, tile_n, lane, kb0, kb1, 2, p.size_k, acc2);
++                    acc[0] = acc2[0];
++                    acc[1] = acc2[1];
++                }
++                else
++                {
++                    if (is_shared)
++                        exl3_dedup_dot_lds_mr<bits_s, cb, MR>(sh_a, B, n_tiles, tile_n, lane, kb0, kb1, cnt, p.size_k, acc);
++                    else
++                        exl3_dedup_dot_lds_mr<bits_r, cb, MR>(sh_a, B, n_tiles, tile_n, lane, kb0, kb1, cnt, p.size_k, acc);
++                }
++            }
++
++            // All warps done reading overlapped sh_a before writing sh_red
++            __syncthreads();
++            if (lane < 16)
++            {
++                #pragma unroll
++                for (int r = 0; r < MR; ++r)
++                    if (r < cnt) sh_red[(r * WARPS + warp_id) * 16 + lane] = acc[r];
++            }
++            __syncthreads();
++            if (lane < 16)
++            {
++                for (int r = warp_id; r < cnt && r < MR; r += WARPS)
++                {
++                    float total = 0.0f;
++                    #pragma unroll
++                    for (int w = 0; w < WARPS; ++w) total += sh_red[(r * WARPS + w) * 16 + lane];
++                    const int64_t out_idx = (int64_t) out_slots[r] * p.size_n + tile_n * 16 + lane;
++                    if (is_shared)
++                        p.C_s[out_idx] = __float2half(total);
++                    else if constexpr (ACT)
++                        ((float*) p.C_r)[out_idx] = total;
++                    else
++                        ((half*)  p.C_r)[out_idx] = __float2half(total);
++                }
++            }
++        }
++    }
++
++    // Fused output Hadamard via completion counters (8 tiles = 128 cols), 4 warps rotating rows in parallel
++    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
++    __syncthreads();
++    __shared__ int sh_last;
++    const int seg = tile_n >> 3;
++    int* ctr = p.counters + y * (p.size_n / 128) + seg;
++    if (threadIdx.x == 0)
++        sh_last = (atomicAdd(ctr, 1) == 7) ? 1 : 0;
++    __syncthreads();
++    if (sh_last)
++    {
++        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
++        const half* svh_y = svh - (int64_t) blockIdx.y * 128;
++        for (int r = warp_id; r < cnt; r += WARPS)
++        {
++            const int64_t off = (int64_t) out_slots[r] * p.size_n + seg * 128;
++            if (is_shared)
++                had_hf_r_128_inner<false, true>(p.C_s + off, p.C_s + off, svh_y + seg * 128, 0.088388347648f);
++            else if constexpr (ACT)
++                had_ff_r_128_inner<false, true>(((const float*) p.C_r) + off, ((float*) p.C_r) + off, svh_y + seg * 128, 0.088388347648f);
++            else
++                had_hf_r_128_inner<false, true>(((const half*) p.C_r) + off, ((half*) p.C_r) + off, svh_y + seg * 128, 0.088388347648f);
++        }
++        __syncthreads();
++        if (threadIdx.x == 0)
++            *ctr = 0;
++    }
++}
++
++#define EXL3_DEDUP_SH_PAIRS(X) \
++    X(2, 6) X(2, 7) \
++    X(3, 6) X(3, 7) \
++    X(4, 6) X(4, 7)
++
++static bool exl3_dedup_sh_pair_ok(int K_r, int K_s)
++{
++    #define X(a, b) if (K_r == a && K_s == b) return true;
++    EXL3_DEDUP_SH_PAIRS(X)
++    #undef X
++    return false;
++}
++
++bool exl3_mgemv_dedup_shared_supported(int k, int n, int K_r, int K_s, bool mcg, bool mul1)
++{
++    static const bool on = []() {
++        const char* env = std::getenv("EXL3_MOE_DEDUP_SHARED");
++        return !(env && env[0] == '0');
++    }();
++    if (!on) return false;
++    if (!mcg || mul1) return false;
++    if (k % 128 || n % 128 || k <= 0 || k > 2048 || n <= 0) return false;
++    return exl3_dedup_sh_pair_ok(K_r, K_s);
++}
++
++template <int bits_r, int bits_s, int MR>
++static void launch_dedup_sh_mr(bool act, dim3 grid, dim3 block, size_t smem, cudaStream_t stream,
++                               const Exl3MoeDedupSharedArgs& p)
++{
++    if (act) hipLaunchKernelGGL((exl3_mgemv_dedup_shared_kernel<bits_r, bits_s, MR, true>),  grid, block, smem, stream, p);
++    else     hipLaunchKernelGGL((exl3_mgemv_dedup_shared_kernel<bits_r, bits_s, MR, false>), grid, block, smem, stream, p);
++}
++
++bool exl3_mgemv_dedup_shared
++(
++    const at::Tensor& A,
++    const at::Tensor& A_s,
++    const at::Tensor& u_exp,
++    const at::Tensor& u_cnt,
++    const at::Tensor& u_slot,
++    const at::Tensor& B_r,
++    const at::Tensor& suh_r,
++    const at::Tensor& svh_r,
++    const at::Tensor& B_s,
++    const at::Tensor& suh_s,
++    const at::Tensor& svh_s,
++    at::Tensor& C_r,
++    at::Tensor& C_s,
++    at::Tensor& counters,
++    int T,
++    int top_k,
++    int E_stride,
++    int K_r,
++    int K_s,
++    bool mcg,
++    bool mul1,
++    bool act,
++    double act_limit
++)
++{
++    const int size_k = (int) A.size(-1);
++    const int size_n = (int) C_r.size(-1);
++    if (!exl3_mgemv_dedup_shared_supported(size_k, size_n, K_r, K_s, mcg, mul1)) return false;
++    if (!(T >= 2 && T <= 8 && top_k >= 1)) return false;
++    const int S = (int) u_exp.size(0);
++    const int n_s = (int) B_s.numel();
++    const int S_r_y = act ? S : (2 * S);
++    if (!(S >= 1 && S_r_y <= 128 && n_s == (act ? 1 : 2))) return false;
++    if ((int) u_slot.size(0) != S || (int) u_slot.size(1) != T) return false;
++
++    const int mr = T <= 4 ? 4 : T <= 6 ? 6 : 8;
++    const size_t sa_stream = (size_t) EXL3_DEDUP_SH_WARPS * T * 128 * sizeof(half);
++    const size_t sa_one = (size_t) size_k * sizeof(half);
++    const size_t sa = (!act && mr >= 6)
++        ? (sa_stream > sa_one ? sa_stream : sa_one)
++        : (size_t) T * size_k * sizeof(half);
++    const size_t red = (size_t) EXL3_DEDUP_SH_WARPS * 16 * mr * sizeof(float);
++    const size_t smem = sa > red ? sa : red;
++    if (smem > 60 * 1024) return false;
++
++    TORCH_CHECK(A.dtype() == at::kHalf && A.is_contiguous(), "exl3_mgemv_dedup_shared: A fp16 contiguous");
++    TORCH_CHECK(u_exp.is_contiguous() && u_cnt.is_contiguous() && u_slot.is_contiguous(),
++                "exl3_mgemv_dedup_shared: dedup tables contiguous");
++    TORCH_CHECK(C_r.is_contiguous() && C_s.is_contiguous() && C_s.dtype() == at::kHalf,
++                "exl3_mgemv_dedup_shared: outputs contiguous, C_s fp16");
++    TORCH_CHECK(C_r.dtype() == (act ? at::kFloat : at::kHalf),
++                "exl3_mgemv_dedup_shared: C_r must be fp16 (!act) or fp32 (act)");
++    TORCH_CHECK(counters.dtype() == at::kInt && counters.is_contiguous()
++                && counters.numel() >= (int64_t) (n_s + S_r_y) * (size_n / 128),
++                "exl3_mgemv_dedup_shared: counters too small");
++    if (act)
++    {
++        TORCH_CHECK(A.numel() >= (int64_t) 2 * S * size_k, "exl3_mgemv_dedup_shared: down A too small");
++        TORCH_CHECK(A_s.dtype() == at::kHalf && A_s.is_contiguous() && A_s.numel() >= (int64_t) 2 * T * size_k,
++                    "exl3_mgemv_dedup_shared: down A_s too small");
++    }
++
++    const at::cuda::OptionalCUDAGuard device_guard(A.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++
++    Exl3MoeDedupSharedArgs p {};
++    p.A = (const half*) A.data_ptr();
++    p.A_s = act ? (const half*) A_s.data_ptr() : nullptr;
++    p.u_exp = (const int64_t*) u_exp.data_ptr();
++    p.u_cnt = (const int*) u_cnt.data_ptr();
++    p.u_slot = (const int*) u_slot.data_ptr();
++    p.B_r = (const uintptr_t*) B_r.data_ptr();
++    p.suh_r = (const uintptr_t*) suh_r.data_ptr();
++    p.svh_r = (const uintptr_t*) svh_r.data_ptr();
++    p.B_s = (const uintptr_t*) B_s.data_ptr();
++    p.suh_s = (const uintptr_t*) suh_s.data_ptr();
++    p.svh_s = (const uintptr_t*) svh_s.data_ptr();
++    p.C_r = C_r.data_ptr();
++    p.C_s = (half*) C_s.data_ptr();
++    p.counters = (int*) counters.data_ptr();
++    p.size_k = size_k;
++    p.size_n = size_n;
++    p.T = T;
++    p.S = S;
++    p.top_k = top_k;
++    p.E_stride = E_stride;
++    p.n_s = n_s;
++    p.act_limit = (float) act_limit;
++
++    const dim3 grid(size_n / 16, n_s + S_r_y);
++    const dim3 block(EXL3_DEDUP_SH_WARPS * 32);
++
++    #define EXL3_DEDUP_SH_LAUNCH(a, b) \
++        if (K_r == a && K_s == b) { \
++            if (mr == 4)      launch_dedup_sh_mr<a, b, 4>(act, grid, block, smem, stream, p); \
++            else if (mr == 6) launch_dedup_sh_mr<a, b, 6>(act, grid, block, smem, stream, p); \
++            else              launch_dedup_sh_mr<a, b, 8>(act, grid, block, smem, stream, p); \
++            return true; \
++        }
++    EXL3_DEDUP_SH_PAIRS(EXL3_DEDUP_SH_LAUNCH)
++    #undef EXL3_DEDUP_SH_LAUNCH
++    return false;
++}

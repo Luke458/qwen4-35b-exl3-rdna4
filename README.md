@@ -1,63 +1,55 @@
 # Qwen4-35B-A3B EXL3 on RDNA4 (vLLM main)
 
 Local serving of **Qwen4-35B-A3B** as an EXL3 quant
-([Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB)) on an
-**AMD Radeon RX 9070 XT (gfx1201, 16 GB)**, through vLLM main: an OpenAI-compatible endpoint with reasoning,
-tool calls and images, and **the model's full 256k-token context on a 16 GB card that also drives a desktop**.
+([Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB)) on a single
+**AMD Radeon RX 9070 XT (gfx1201, 16 GB)** through vLLM main: an OpenAI-compatible server with reasoning,
+tool calls, vision, **256k-token context**, and **~209 tok/s speculative decoding (up to ~298 tok/s on math / 276 tok/s on code)** on a 16 GB card that also drives a desktop.
 
-- **Long context:** vLLM's Octave KV cache (3-4 bits per value), with the attention layers' K/V kept in 2 GiB of
-  pinned host RAM (vLLM's HiSparse, wired for AMD by this repo). Recall of five hidden codes is 5/5 at 250k tokens.
-- **Fast follow-up turns:** prefix caching. After a 250k-token conversation, the next turn starts in ~1.4 s.
-- **Decode:** 106-116 tok/s for one stream after fusing the decode path's kernels and tuning the GEMVs for
-  RDNA4's issue rate (fork patches 0005, 0007, 0009, 0010); 127-133 tok/s with MTP speculative decoding, whose
-  verify step runs every weight matrix once for all its tokens (fork patch 0006). Two parallel requests: 151 tok/s
-  combined.
-- **Checkpoint:** Mia-AiLab's upgraded quant of 2026-12-06 (KL to BF16 -20% by its card; our held-out perplexity
-  -1.1%) with Qwen's updated MTP head of 2026-12-07 spliced in ([details](docs/QWEN4.md#checkpoint-upgrade-2026-12-08)).
-- **Vision:** images up to 1 MP at the full 256k context, with the vision tower on the GPU and its weights
-  streamed from host RAM (~1 s per new image, ~10 MiB of VRAM between images).
-- **Two requests at once** in the `2x64k-host` profile.
+## Highlights
 
-It is a vLLM plugin ([`vllm_plugin/`](vllm_plugin/README.md)) that runs the checkpoint's trellis-quantized
-weights, including its 256-expert MoE layers, through custom gfx1201 kernels from a pinned ROCm port of
-ExLlamaV3. vLLM main is built natively for gfx1201 by a script in this repo. No weights or compiled binaries
-are distributed here.
+- **Near-roofline RDNA4 decode (`0001`–`0010` kernel patches + Triton fusions):**
+  - **Plain single-stream decode:** **129.3 tok/s** (`7.73 ms/step`, `12.10 GiB` weights) — combining RDNA4 issue-rate trellis decode (`0007`), fused 1-token shared+routed MoE (`0009`), mixed-width grouped GEMV (`0010`), INT8 hyper-connections (`hc_up` + single-kernel W8A16 `hc_down`), and fused QSA indexer prep.
+  - **MTP-2 / MTP-3 speculative decoding:** **208.1–208.7 tok/s** overall (**255 tok/s code, 269 tok/s math**, `11.2–12.9 ms/step`, `12.46 GiB` weights) — powered by streaming-LDS heterogeneous multi-row GEMV (`MR=2/4/6/8/16`, `lm_head` at up to **610 GB/s**), fused shared+deduplicated-routed multi-token MoE (`0008`, cutting 13 MoE kernels/layer down to 4), and FP16 Triton GDN speculative decode.
+  - **DFlash2 speculative decoding (`N=5`):** **198.7 tok/s** overall (**275.9 tok/s code, 298.2 tok/s math**, `14.74 ms/step`, `12.37 GiB` weights, `14,645 MiB` server peak) — quantizing all 33 dense drafter linears to single-kernel W8A16 G128 INT8 (-256 MiB VRAM, 3.8× faster drafter GEMMs), pruning `compute_candidates` to the target's draft vocabulary (`-0.74 ms/step`), and eliminating tap clones.
+- **Full 256k context on 16 GB:** vLLM's Octave KV cache (`octave_k3v4`, 3–4 bits/value) with attention K/V kept in 2 GiB of pinned host RAM (vLLM HiSparse wired for AMD by this repo). Recall of five hidden vault codes is 5/5 at 250k tokens.
+- **Fast follow-up turns:** prefix caching in all `*-host` profiles (~1.4 s to start a follow-up turn after a 250k-token conversation).
+- **Vision & concurrency:** 1 MP images up to 256k context (`vision-256k-host`, streaming weights from pinned host RAM at ~1 s/image and ~10 MiB idle VRAM), and two parallel requests (`2x64k-host`, 151+ tok/s combined).
+- **Checkpoint:** Mia-AiLab's upgraded quant of 2026-12-06 (KL to BF16 -20%; held-out perplexity -1.1%) with Qwen's updated MTP head of 2026-12-07 spliced in ([details](docs/QWEN4.md#checkpoint-upgrade-2026-12-08)).
 
-| Qwen4-35B-A3B, 16 GB card | |
-|---|---|
-| context | up to 262,144 tokens (the model's maximum) |
-| decode, one stream | **106-116 tok/s**, **127-133 tok/s** with MTP; 62-63 tok/s with a 250k-token context (before the decode fusions) |
-| prompt processing | 1.4-1.7k tok/s (a 250k-token prompt takes ~2.6-2.9 minutes); cached prefixes are skipped |
-| server VRAM at peak | 14,431-15,125 MiB depending on the profile, leaving 775-1,469 MiB for the desktop |
-| features | chat, reasoning (`reasoning` field), OpenAI tool calls, images (`vision-*` profiles) |
-| host | Linux, ROCm SDK; the default profile pins 2 GiB of RAM (tested with 62 GB) |
+This repository provides a vLLM plugin ([`vllm_plugin/`](vllm_plugin/README.md)) backed by custom gfx1201 HIP kernels atop a pinned ROCm port of ExLlamaV3 plus a native vLLM main build script for gfx1201. No weights or compiled binaries are distributed here.
 
-Measured on 2026-12-06/08 with vLLM commit `7f302bd`. The technical write-up, including the bugs found on the
-way, is in [docs/QWEN4.md](docs/QWEN4.md). This is an experimental, narrowly tested setup: one card, one
-checkpoint, one request at a time.
+### Performance Summary (RX 9070 XT 16 GB, `--bench-mtp 512`, `octave_k3v4`)
+
+| Mode | Overall tok/s | Code (P1) | Math (P4) | Step Time | Weights | Server Peak | Desktop Headroom |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Plain `M=1`** | **129.3 tok/s** | 129.4 | 129.5 | 7.73 ms | 12.10 GiB | 14,388 MiB | 1,512 MiB |
+| **MTP-2** (`2.34 tok/step`) | **208.1 tok/s** | 239.2 | 245.3 | 11.24 ms | 12.46 GiB | 14,860 MiB | 1,040 MiB |
+| **MTP-3** (`2.70 tok/step`) | **208.7 tok/s** | **255.3** | **268.5** | 12.92 ms | 12.46 GiB | 14,861 MiB | 1,039 MiB |
+| **MTP-4** (`2.99 tok/step`) | **199.8 tok/s** | 245.8 | 256.4 | 14.93 ms | 12.46 GiB | 14,948 MiB | 952 MiB |
+| **DFlash2 `N=5`** (`2.93 tok/step`) | **198.7 tok/s** | **275.9** | **298.2** | 14.74 ms | 12.37 GiB | 14,645 MiB | 1,255 MiB |
+| **DFlash2 `N=7`** (`3.07 tok/step`) | **174.1 tok/s** | 260.4 | 288.5 | 17.59 ms | 12.37 GiB | 14,857 MiB | 1,043 MiB |
+
+*(Measured 2026-12-08 on vLLM commit `7f302bd` across 6 greedy prompts / 3,066 decode tokens with patches `0001`–`0010` and `EXL3_HC_EXL3=0`. Prompt processing: 1.4–1.7k tok/s. Full engineering breakdown in [docs/BANDWIDTH_OPTIMIZATION_PLAN.md](docs/BANDWIDTH_OPTIMIZATION_PLAN.md) and [docs/QWEN4.md](docs/QWEN4.md).)*
 
 ## Quickstart
 
 Prerequisites:
-- Linux with the amdgpu driver and access to `/dev/kfd` and `/dev/dri`.
-- A ROCm SDK at `/opt/rocm` with the HIP compiler, `rocm-cmake` and the `amdsmi` Python bindings. Tested with
-  the CachyOS/Arch ROCm 10.2 packages; vLLM and torch come as ROCm 7.2 wheels plus a local build.
+- Linux with the `amdgpu` driver and access to `/dev/kfd` and `/dev/dri`.
+- A ROCm SDK at `/opt/rocm` with `hipcc`, `rocm-cmake`, and the `amdsmi` Python bindings (tested with CachyOS/Arch ROCm 10.2 packages; PyTorch uses ROCm 7.2 wheels plus a native vLLM build).
 - Git, Python 3, [uv](https://docs.astral.sh/uv/).
-- Disk: about 25 GB for the build (venv and vLLM source tree) plus 56 GB for the model. On btrfs, put the model
-  in an **uncompressed** directory (step 2 below; [why](#limits)).
-- RAM: the 38 GiB n-gram table is read from the checkpoint through the page cache rather than loaded, and the
-  default profile pins 2 GiB for the K/V cache; tested on a machine with 62 GB.
+- Disk: ~25 GB for the build (venv + vLLM tree) plus 56 GB for the checkpoint (+0.8 GB optional for DFlash2). On btrfs, put models in an **uncompressed** directory (`chattr +m`; [why](#limits)).
+- RAM: the 38 GiB n-gram table is mmap'd through the page cache rather than pinned; `*-host` profiles pin 2 GiB for host K/V (tested with 62 GB RAM).
 
 ```bash
 git clone https://github.com/Luke458/qwen4-35b-exl3-rdna4.git
 cd qwen4-35b-exl3-rdna4
 
-# 1. build vLLM main for gfx1201 into .venv-vllm, install the plugin, build the kernel extension
-#    (~25 min plus downloads; re-running skips finished steps; --check shows what it would do)
+# 1. Build vLLM main for gfx1201 into .venv-vllm, install the plugin, and build the kernel extension
+#    (~25 min plus downloads; re-running skips finished steps; --check previews actions)
 vllm_plugin/tools/build_vllm_main.sh
 
-# 2. download the tested checkpoint (56 GB) and Qwen's updated MTP head (0.35 GB), then splice the head in.
-#    On btrfs, first create the download directory with compression off:
+# 2. Download the tested checkpoint (56 GB) and Qwen's updated MTP head (0.35 GB), then splice the head in.
+#    On btrfs, disable compression before downloading:
 #    mkdir -p ~/models/qwen4-35b-a3b-exl3-16gb-mia && chattr +m ~/models/qwen4-35b-a3b-exl3-16gb-mia
 uvx --from huggingface_hub hf download Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB \
   --revision 550992c508ef102309bb4e80b0c2bc3053c1a780 --local-dir ~/models/qwen4-35b-a3b-exl3-16gb-mia
@@ -65,158 +57,104 @@ uvx --from huggingface_hub hf download turboderp/Qwen4-35B-A3B-exl3 mtp3.safeten
   --revision 09730264559e1fefd927d2b69dc8470a619619c7 --local-dir ~/models/qwen4-mtp-head
 python3 vllm_plugin/tools/splice_mtp_head.py ~/models/qwen4-35b-a3b-exl3-16gb-mia \
   ~/models/qwen4-mtp-head/mtp3.safetensors ~/models/qwen4-35b-a3b-exl3-16gb
-#    then delete the two download directories (on btrfs the splice shares their data, so this costs no space)
 
-# 3. serve (default: 256k context, text, K/V in host RAM, prefix caching; --list shows the other profiles)
-./serve-qwen4.sh
+# Optional (for dflash2-* profiles): download the DFlash2 drafter (~0.8 GB)
+uvx --from huggingface_hub hf download RadixArk/Qwen4-35B-A3B-Dflash2 \
+  --local-dir ~/models/qwen4-35b-a3b-dflash2
+
+# 3. Serve (--list prints all profiles and desktop VRAM headroom)
+./serve-qwen4.sh                 # default: 256k-host (full 256k context, prefix caching)
+./serve-qwen4.sh mtp3-64k        # fastest all-round (~209 tok/s, 64k context)
+./serve-qwen4.sh dflash2-16k     # fastest code & math (~276 code / 298 math tok/s)
 ```
 
-The build clones vLLM at the pinned commit into `vendor/vllm-main`, creates `.venv-vllm` with torch
-2.14.0+rocm7.2 and the tested package set, compiles vLLM for gfx1201 and builds the kernel extension into
-`~/models/exl3ext-main`. `serve-qwen4.sh` checks VRAM and RAM headroom, then starts the server; set `MODEL_DIR`,
-`EXL3_EXT_DIR` or `VENV` if things live elsewhere. Startup takes about 30 seconds when the checkpoint is in the
-page cache; the first start also compiles a small attention kernel (~15 s, cached in `~/.cache/exl3rocm`).
-After pulling new kernel patches (`vllm_plugin/patches/exl3-fork`), re-run `build_vllm_main.sh`: it rebuilds the
-extension when its patch set differs from the checkout's.
+`build_vllm_main.sh` clones vLLM at the pinned commit into `vendor/vllm-main`, builds `.venv-vllm` (torch 2.14.0+rocm7.2), compiles vLLM for `gfx1201`, and builds the patched kernel extension into `~/models/exl3ext-main`. After pulling new kernel patches under `vllm_plugin/patches/exl3-fork/`, re-run `build_vllm_main.sh`: it detects patch hash changes and rebuilds only the extension.
 
-When the log shows `Application startup complete`, the endpoint is **`http://127.0.0.1:8000/v1`** with model
-ID **`qwen4-35b-a3b`** (loopback only):
+When the log prints `Application startup complete`, the endpoint is **`http://127.0.0.1:8000/v1`** with model ID **`qwen4-35b-a3b`** (loopback only):
 
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Write a haiku about GPUs."}],
        "max_tokens":256,"chat_template_kwargs":{"enable_thinking":false}}'
-python3 vllm_plugin/tools/bench_client.py --model qwen4-35b-a3b   # decode tok/s
+python3 vllm_plugin/tools/bench_client.py --model qwen4-35b-a3b   # measure decode tok/s
 ```
 
-Drop `chat_template_kwargs` and the model thinks first, returning its thoughts in the message's `reasoning`
-field (allow a larger `max_tokens`). OpenAI-style `tools` come back as `tool_calls`; in the `vision-*` profiles,
-images are accepted as `image_url` content parts (capped at 1 MP). If your shell exports `VLLM_API_KEY`, vLLM
-requires that key from clients. Stop the server with Ctrl-C.
+Omit `chat_template_kwargs` to enable thinking (returned in the message's `reasoning` field). OpenAI `tools` return as `tool_calls`; `vision-*` profiles accept `image_url` content parts up to 1 MP. Exporting `VLLM_API_KEY` enables bearer auth.
 
-## Profiles
+## Serving Profiles
 
-`./serve-qwen4.sh <profile>` picks one; arguments after the profile go to `vllm serve`. "Server peak" is the
-server's own VRAM with a prompt close to the context limit. Everything else on the card (your desktop; check
-`rocm-smi --showmeminfo vram` before starting) comes on top of it. The last column is 15,900 MiB minus the peak:
-15,900 MiB of the card's 16,304 is the line the test runs' watchdog enforced, and the launcher warns when other
-apps already use more than that allowance. The test desktop used 0.55-1.9 GiB depending on what was open.
+Run `./serve-qwen4.sh <profile>` (extra trailing flags pass straight to `vllm serve`; `./serve-qwen4.sh --list` prints the live table). **Desktop headroom** is `15,900 MiB − server peak` (leaving a safety margin below the 16,304 MiB card limit).
 
-**Which one:**
-- `256k-host` (default) for chat and long documents: full context, fast follow-up turns, the most desktop
-  headroom of the long-context profiles.
-- `mtp1-128k-host`: MTP speculative decoding, the fastest long-context profile (127 vs 106 tok/s for
-  `256k-host`) with half the context.
-- `vision-256k-host` for images.
-- `2x64k-host` when a client sends requests in parallel (for example a chat UI's background title request).
-- `64k` for the most conservative setup: everything on the GPU, no pinned host RAM, no HiSparse (experimental in
-  vLLM), the most desktop headroom; but no prefix caching, so each turn re-reads the conversation.
-- `fp8-48k` for an 8-bit KV cache.
+All profiles default to `EXL3_HC_EXL3=0`: quantizing hyper-connection `hc_up` (per-row INT8) and `hc_down` (single-kernel W8A16 G128 Triton WMMA) frees **~340 MiB** over FP16 (~160–180 MiB smaller than old `EXL3_HC_EXL3=down`) while running faster across `M=1..8` (+0.0015 nats PPL over 24,356 tokens).
 
-K/V in host RAM, prefix caching:
+**Recommended starting points:**
+- `mtp3-64k`: **best all-round** — **208.7 tok/s** overall (255 code / 269 math), 64k GPU KV, 1,039 MiB desktop headroom.
+- `mtp2-64k`: **lowest step latency** — **208.1 tok/s** overall (`11.24 ms/step`), strong even on low-acceptance creative prose.
+- `dflash2-16k`: **fastest for code & math** — **198.7 tok/s** overall, **275.9 code / 298.2 math**, 1,255 MiB desktop headroom.
+- `mtp3-128k-host`: **fast long context** — MTP-3 + 128k context in 2 GiB pinned host RAM + prefix caching.
+- `256k-host` (default): **maximum context** — full 256k context, prefix caching, 1,470 MiB desktop headroom.
+- `vision-256k-host`: 256k context + 1 MP images (streamed GPU vision tower).
+- `2x64k-host`: two concurrent requests (64k each, prefix caching).
+- `64k` / `fp8-48k`: conservative GPU-only profiles with no HiSparse and maximum desktop headroom.
 
-| profile | context | KV cache | decode | prefill (long prompt) | server peak | desktop allowance |
-|---|---:|---|---|---|---:|---:|
-| `256k-host` (default) | 262,144 | Octave, 540 MiB GPU + 2 GiB host | **105.7 tok/s**; 62-63 at 250k (before the fusions) | 1,420-1,580 tok/s at 250k; follow-ups 1.4 s | 14,590 MiB | 1,310 MiB |
-| `vision-256k-host` (GPU vision tower, streamed weights) | 262,144 | Octave, 540 MiB GPU + 2 GiB host | 62-67 tok/s | 1,436 tok/s at 250k; 1 MP image ~1 s | 14,711 MiB | 1,189 MiB |
-| `mtp1-128k-host` (MTP) | 131,072 | Octave, 440 MiB GPU + 2 GiB host | **126.9 tok/s**; 80 at 125k (before patch 0006) | 1,544-1,566 tok/s at 125k | 15,054 MiB | 846 MiB |
-| `2x64k-host` (two requests at once) | 65,536 each | Octave, 500 MiB GPU + 2 GiB host | **151 tok/s combined** for two 300-token requests (139 before patch 0007, 80 before the fusions) | ~1,500 tok/s at 60k | 14,960 MiB | 940 MiB |
+### Speculative Decode Profiles
 
-KV cache on the GPU, no prefix caching:
+| Profile | Context | Spec Method | KV Pool | Measured Decode (offline) | Server Peak | Desktop Headroom |
+|---|---:|---|---|---|---|---:|
+| `mtp3-64k` | 65,536 | MTP-3 (`[1,4]`) | Octave, 600 MiB GPU | **208.7 tok/s** (255 code / 269 math) | 14,861 MiB | 1,039 MiB |
+| `mtp2-64k` | 65,536 | MTP-2 (`[1,3]`) | Octave, 600 MiB GPU | **208.1 tok/s** (239 code / 245 math) | 14,860 MiB | 1,040 MiB |
+| `mtp3-128k-host` | 131,072 | MTP-3 (`[1,4]`) | Octave, 440 MiB GPU + 2 GiB host, PC | MTP-3 + 128k HiSparse | ~14,950 MiB | ~950 MiB |
+| `dflash2-16k` | 16,384 | DFlash2 `N=5` INT8 (`[1,6]`) | Octave, 648 MiB GPU | **198.7 tok/s** (**276 code / 298 math**) | 14,645 MiB | 1,255 MiB |
+| `dflash2-n7-16k` | 16,384 | DFlash2 `N=7` INT8 (`[1,8]`) | Octave, 829 MiB GPU | **174.1 tok/s** (260 code / 288 math) | 14,857 MiB | 1,043 MiB |
+| `mtp4-32k` | 32,768 | MTP-4 (`[1,5]`) | Octave, 648 MiB GPU | **199.8 tok/s** (246 code / 256 math) | 14,948 MiB | 952 MiB |
+| `mtp1-64k` | 65,536 | MTP-1 (`[1,2]`) | Octave, 600 MiB GPU | single-draft MTP | 14,705 MiB | 1,195 MiB |
+| `mtp1-128k-host` | 131,072 | MTP-1 (`[1,2]`) | Octave, 440 MiB GPU + 2 GiB host, PC | single-draft MTP + 128k | 14,944 MiB | 956 MiB |
 
-| profile | context | KV cache | decode | prefill (long prompt) | server peak | desktop allowance |
-|---|---:|---|---|---|---:|---:|
-| `64k` | 65,536 | Octave, 480 MiB | **116 tok/s** | 1,744 tok/s at 62k | 14,431 MiB | 1,469 MiB |
-| `128k` | 131,072 | Octave, 900 MiB | 71-73 tok/s | 1,740 tok/s at 125k | 14,921 MiB | 979 MiB |
-| `160k` | 163,840 | Octave, 1,150 MiB | 70-71 tok/s | 1,689 tok/s at 155k | 14,928 MiB | 972 MiB |
-| `mtp1-64k` (MTP) | 65,536 | Octave, 600 MiB | **133 tok/s** | 1,638 tok/s at 62k | 14,815 MiB | 1,085 MiB |
-| `vision-32k` (GPU vision tower) | 32,768 | Octave, 300 MiB | ~70 tok/s | | 14,810 MiB | 1,090 MiB |
-| `vision-64k` (CPU vision tower) | 65,536 | Octave, 480 MiB | 71-72 tok/s | 1,722 tok/s at 62k | 14,540 MiB | 1,360 MiB |
-| `vision-128k` (CPU vision tower) | 131,072 | Octave, 900 MiB | | | 14,990 MiB | 910 MiB |
-| `fp8-48k` | 49,152 | fp8, 672 MiB | 79-80 tok/s | 1,514 tok/s at 49k | 14,545 MiB | 1,355 MiB |
+### Long-Context, Vision & Plain Profiles
 
-Decode figures in bold were measured with the decode fusions and fork patches 0005-0007, 0009 and 0010 (2026-12-08,
-`bench_client.py` median); the others predate them, which together made decode 53-61% faster without MTP, 46-66%
-with it and 88% with two requests ([fusions](docs/QWEN4.md#decode-fusions),
-[patch 0006](docs/QWEN4.md#multi-row-verify-fork-patch-0006),
-[patches 0007-0010](docs/QWEN4.md#decode-issue-rate-and-fewer-launches-fork-patches-0007-0009-0010)). Prefill and
-peak figures predate them too; the fusions lowered the smoke-test peaks by 85-220 MiB.
+| Profile | Context | KV Cache | Notes | Server Peak | Desktop Headroom |
+|---|---:|---|---|---:|---:|
+| `256k-host` *(default)* | 262,144 | Octave, 540 MiB GPU + 2 GiB host, PC | Full context, 1.4 s follow-ups, 129 tok/s short | ~14,430 MiB | ~1,470 MiB |
+| `vision-256k-host` | 262,144 | Octave, 540 MiB GPU + 2 GiB host, PC | Streamed GPU vision tower (~1 s / 1 MP image) | ~14,550 MiB | ~1,350 MiB |
+| `2x64k-host` | 65,536 × 2 | Octave, 500 MiB GPU + 2 GiB host, PC | Two concurrent requests (151+ tok/s combined) | ~14,800 MiB | ~1,100 MiB |
+| `64k` | 65,536 | Octave, 480 MiB GPU | **129.3 tok/s** plain decode, no HiSparse | ~14,270 MiB | ~1,630 MiB |
+| `128k` / `160k` | 131k / 164k | Octave, 900 / 1,150 MiB GPU | GPU-only long context | ~14,765 MiB | ~1,135 MiB |
+| `vision-32k` | 32,768 | Octave, 300 MiB GPU | Resident GPU vision tower | ~14,650 MiB | ~1,250 MiB |
+| `vision-64k` / `128k` | 65k / 131k | Octave, 480 / 900 MiB GPU | CPU fp32 vision tower (~15 s / 1 MP image) | ~14,380–14,830 MiB | ~1,070–1,520 MiB |
+| `fp8-48k` | 49,152 | fp8, 672 MiB GPU | 8-bit KV alternative to Octave | ~14,385 MiB | ~1,515 MiB |
 
-All profiles run one sequence with 1,024-token prefill chunks, breakable CUDA graphs and a 32 MiB ROCr scratch
-limit. The exact flags are in `serve-qwen4.sh`; measurements and logs are in
-[docs/QWEN4.md](docs/QWEN4.md#16-gb-profiles).
+*(PC = prefix caching enabled. All profiles use 1,024-token prefill chunks, breakable CUDA graphs, and `HSA_SCRATCH_SINGLE_LIMIT=33554432`.)*
 
-- **K/V in host RAM (`*-host`).** The 10 attention layers' main K/V lives in pinned host memory through vLLM's
-  HiSparse connector. The GPU holds the attention indexer's keys, a small page cache and the rows each decode step
-  selects, so the GPU KV pool stays at 440-540 MiB whatever the context. KV quality is the same as with the cache
-  on the GPU (mean KL vs an fp16 cache 0.0159 for both). The server pins 2 GiB more host RAM.
-- **Prefix caching.** A follow-up turn re-reads only what is new, in 2,112-token blocks: after a 60k-token
-  conversation the next turn started in 0.7 s instead of 40 s, after 250k in 1.4 s instead of ~2.9 minutes. KV
-  quality after a cache hit is unchanged (KL 0.0136 vs 0.0137); prefill is ~4% slower.
-- **MTP** (one draft token) accepts the draft 76-80% of the time, for 1.7-1.8 tokens per step at ~1.4x the cost
-  of a plain step. With MTP at 256k (no prefix caching) decode
-  stays at 78 tok/s with a 250k-token context, at a 15,125 MiB peak; no profile uses it (see the
-  [notes](docs/QWEN4.md#256k-kv-in-host-ram-hisparse)).
-- **Vision tower.** `vision-256k-host` keeps the tower's 0.83 GiB of weights in pinned host RAM and copies each
-  block to the GPU just before it runs (`EXL3_VISION_STREAM=1`): a request with a new 1 MP image takes ~1-1.7 s.
-  `vision-32k` keeps the weights on the GPU (0.84 GiB); `vision-64k` and `vision-128k` run the tower on the CPU
-  (`EXL3_VISION_CPU=1`: ~15 s per new 1 MP image on a 6-core Ryzen 5 5600X, ~2 GiB more RAM).
-- **`EXL3_HC_EXL3=down`** (the `*-host`, `160k`, `mtp1-64k` and `vision-32k` profiles) keeps the hyper-connection
-  down-projection as EXL3: ~300 MiB lower peak, ~3% slower decode.
-- **Octave vs fp8 KV.** Octave (`octave_k3v4`: K at 3 bits with a 4-bit RoPE block, V at 4 bits, from vLLM
-  main's ROCm backend) holds about 1.8x the tokens of fp8 in the same memory and prefills ~15% faster, but decodes
-  ~8% slower (73 vs 78-80 tok/s) and is measurably further from fp16 (below).
+## Architecture & Key Optimizations
+
+- **EXL3 RDNA4 Kernel Patch Series (`vllm_plugin/patches/exl3-fork/0001`–`0010`):**
+  - `0001`–`0006`: Barrier-free `fdot2` GEMV core, multi-row verify GEMV, graph-safe fused Hadamards, AMD lane-0 block-reduction fix, and fused multi-row GEMV (`exl3_gemv_mr_fused`).
+  - `0007`: RDNA4 issue-rate trellis decode (inline asm 16-bit codebook hash, `v_bfe_u32` bitfields, ping-pong software-pipelined trellis loads, VALU-only DPP Hadamard butterflies).
+  - `0008`: Streaming-LDS heterogeneous flat-block `exl3_gemv_mr_fused` (`MR=2/4/6/8/16`, grid-aware streaming threshold, `0007` pipelining, up to **610 GB/s** on `lm_head`), plus graph-safe multi-token MoE expert deduplication (`exl3_mgemv_dedup`) and **fused shared+deduplicated-routed multi-token MoE** (`exl3_mgemv_dedup_shared`, 2 HIP launches for `T=2..8` with LDS `had_in`, on-the-fly SiLU-mul, completion-counter `had_out`, and streaming `5–8 KiB` LDS on `T >= 5`).
+  - `0009` & `0010`: 1-token fused shared+routed MoE (`exl3_moe_shared_mgemv`) and 1-token mixed-width grouped GEMV (`exl3_gemv_groups`).
+- **Triton & Plugin Decode Fusions (`vllm_plugin/exl3rocm/`):**
+  - Single-kernel completion-counter Split-K W8A16 G128 INT8 Triton WMMA (`w8a16_linear.py`) backing both DFlash2's 33 dense linears and Qwen4's 81 `hc_down` layers (eliminating vLLM's `M >= 5` `swmmac_gemm` cliff and freeing ~430 MiB combined with INT8 `hc_up`).
+  - Single-block `moe_route_dedup` (fusing router softmax/top-k with cross-token expert deduplication), FP16 ROCm Triton GDN speculative decode (`gdn_spec_decode.py`), fused QSA indexer prepare + `mul_sigmoid` gate (`qsa_indexer_fused.py`), draft-vocab pruned DFlash2 `compute_candidates` + zero-clone taps (`dflash.py`).
+  - Every optimization ships with a `=0` environment kill switch and bitwise/perplexity verification (details in [`vllm_plugin/README.md`](vllm_plugin/README.md) and [`docs/BANDWIDTH_OPTIMIZATION_PLAN.md`](docs/BANDWIDTH_OPTIMIZATION_PLAN.md)).
 
 ## Limits
 
-- **KV quality.** Measured as KL divergence from an fp16 KV cache, over 17k teacher-forced decode positions
-  (36 prompts up to 28k tokens). `octave_k3v4` scores 0.016 mean KL, about 1.6x fp8's 0.010. Its top choice
-  matches fp16's at 97.0% of positions, vs 97.6% for fp8. No task benchmark yet. Use `fp8-48k` if you would
-  rather not depend on a 3-4 bit cache. Details in [docs/QWEN4.md](docs/QWEN4.md#octave-kv-cache).
-- **One request at a time** except in `2x64k-host`; elsewhere a second request waits in the queue.
-- **Prefix caching only in the host profiles.** The profiles with the KV cache on the GPU re-read the whole
-  conversation each turn.
-- **HiSparse is experimental** in vLLM main. This plugin wires it for the AMD attention path
-  (`exl3rocm/hisparse_qsa.py`, `exl3rocm/octave_exact.py`); it was tested with one request at a time on one card.
-- **Desktop headroom.** The profiles leave 775-1,469 MiB of VRAM for everything else on the card. A browser, a
-  game or another GPU job can use more; the launcher warns at start, but VRAM other apps take later can still
-  exhaust the card.
-- **Vision checked on one test image.** A drawn image with a red square, a blue circle and a green triangle was
-  described correctly through the server (all three shapes and colors, in every run).
-- **Comparison with the checkpoint's model card.** Mia-AiLab's card targets 256K context with INT4 KV, vision and
-  MTP on 16 GB using their TensorFold runtime and does not publish a measured peak. Here, 256k runs with vision;
-  MTP runs at 128k with prefix caching (256k with MTP fits only without it, with ~0.75 GiB left for the desktop).
-- **Compressed storage slows the first requests.** The 38 GiB n-gram table is read in random 4 KiB rows from the
-  checkpoint files. On btrfs with `compress=zstd`, each row read decompresses a whole compressed extent: on a
-  cold server a 3.5k-token prompt plus 200 tokens took 9.46 s instead of 6.65 s and the first tool call 4.67 s
-  instead of 0.90 s. Once warm both are the same. On btrfs, create the model directory with `chattr +m` before
-  downloading into it, or copy an existing download into such a directory; `chattr` does not rewrite files
-  already there.
-- **Allocator.** Do not enable `expandable_segments` (`PYTORCH_CUDA_ALLOC_CONF` / `PYTORCH_HIP_ALLOC_CONF`): on this
-  ROCm build it corrupted live weights. The launcher refuses it.
-- **32 GB cards.** The Radeon AI PRO R9700 has the same gfx1201 chip, so the build should run there unchanged,
-  with room to keep the whole cache on the GPU. Untested; the profiles are sized for 16 GB.
-- Single GPU; the server binds to loopback. Exposing it remotely needs TLS, access controls or a hardened proxy.
+- **KV quality:** Measured against FP16 KV over 17k decode positions, `octave_k3v4` scores 0.016 mean KL (97.0% top-1 agreement) vs 0.010 (97.6%) for `fp8`. Use `fp8-48k` if you prefer an 8-bit cache.
+- **INT8 hyper-connections:** Default `EXL3_HC_UP_INT8=1` + `EXL3_HC_DOWN_INT8=1` shifts 24,356-token perplexity from `4.3566` to `4.3632` (+0.15% / +0.0015 nats) while freeing ~340 MiB VRAM. Set `EXL3_HC_UP_INT8=0 EXL3_HC_DOWN_INT8=0` (or `EXL3_HC_EXL3=down`) to revert.
+- **Concurrency & prefix caching:** Single active request except `2x64k-host`; prefix caching is enabled only in `*-host` profiles (HiSparse is experimental in vLLM main).
+- **Desktop headroom:** Profiles leave ~950–1,630 MiB for other GPU apps; heavy browsers/games can still push past 16 GB.
+- **Compressed storage:** Keep the 38 GiB mmap'd n-gram table uncompressed (`chattr +m` on btrfs before downloading) so cold random 4 KiB reads do not trigger zstd extent decompression.
+- **Allocator:** Never enable `expandable_segments` (`PYTORCH_CUDA_ALLOC_CONF` / `PYTORCH_HIP_ALLOC_CONF`); it corrupts live weights on this ROCm build and the launcher refuses it.
+- **32 GB cards (Radeon AI PRO R9700, same gfx1201):** Untested; the build should work unchanged with much larger GPU KV pools.
+- Single GPU, loopback-bound by default; remote exposure requires TLS and access control.
 
-## Other routes and research
+## Documentation
 
-- [Qwen4 technical notes](docs/QWEN4.md): architecture mapping, the plugin pieces, findings (an exllamav3
-  reduction bug that skewed MoE outputs on AMD, allocator weight corruption, building vLLM main on a ROCm 10.2
-  host, HiSparse on AMD), memory and open issues.
-- [Standalone server](docs/STANDALONE.md): the original single-user server on the ROCm fork's runtime without
-  vLLM (Qwen4 decodes at 25-28 tok/s there), kept for reference and for kernel experiments.
-- [Kernel status](docs/STATUS.md), [optimisation notes](docs/OPTIMIZATION.md), [decode trace](docs/DECODE_TRACE.md)
-  and the [vLLM port assessment](docs/VLLM_PORT_ASSESSMENT.md): the research that led to the plugin.
+- [Bandwidth optimization plan & benchmark log](docs/BANDWIDTH_OPTIMIZATION_PLAN.md): full Phase 1–4 roofline analysis, kernel microbenchmarks, perplexity checks, and end-to-end progression from 92 → 209 tok/s (298 tok/s math).
+- [Plugin reference & environment switches](vllm_plugin/README.md): every module, fork patch `0001`–`0010`, Qwen3.8-27B profiles, and kill switches.
+- [Qwen4 technical notes](docs/QWEN4.md): architecture mapping, HiSparse on AMD, Octave KV, checkpoint upgrade, and bugs fixed.
+- [Standalone server](docs/STANDALONE.md), [kernel status](docs/STATUS.md), [optimisation notes](docs/OPTIMIZATION.md), [decode trace](docs/DECODE_TRACE.md).
 
-## Upstream and licensing
+## Upstream and Licensing
 
-MIT-licensed (see [LICENSE](LICENSE)). The kernels build on
-[CarouselAether/rocm_exl3](https://github.com/CarouselAether/rocm_exl3) at a pinned revision,
-itself a port of [ExLlamaV3](https://github.com/turboderp-org/exllamav3). The vLLM plugin's
-structure is adapted from [0xSero/exl3xpu](https://github.com/0xSero/exl3xpu); its exact-row attention kernel
-is a build-time patch of vLLM's Octave kernel and its 4-bit KV attention kernel is adapted from vLLM's (both
-Apache-2.0). Qwen4 runs on [vLLM](https://github.com/vllm-project/vllm)
-main, whose Qwen4 support came with [vLLM PR #71659](https://github.com/vllm-project/vllm/pull/71659). The model is
-[Qwen](https://huggingface.co/Qwen)'s Qwen4-35B-A3B, quantized by [Mia-AiLab](https://huggingface.co/Mia-AiLab).
-See [third-party notices](THIRD_PARTY_NOTICES.md). Model weights are downloaded separately and remain subject to
-their own license.
+MIT-licensed (see [LICENSE](LICENSE)). Kernels build on [CarouselAether/rocm_exl3](https://github.com/CarouselAether/rocm_exl3) (a ROCm port of [ExLlamaV3](https://github.com/turboderp-org/exllamav3)). Plugin structure is adapted from [0xSero/exl3xpu](https://github.com/0xSero/exl3xpu); exact-row Octave and 4-bit KV attention kernels are adapted from [vLLM](https://github.com/vllm-project/vllm) (Apache-2.0). Model weights ([Qwen4-35B-A3B](https://huggingface.co/Qwen), quantized by [Mia-AiLab](https://huggingface.co/Mia-AiLab); optional [RadixArk DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)) are downloaded separately under their own licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

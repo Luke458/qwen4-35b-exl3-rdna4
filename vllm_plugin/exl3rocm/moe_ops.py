@@ -52,6 +52,15 @@ _HOST_SORT = os.environ.get("EXL3_MOE_HOST_SORT", "1") != "0"
 # EXL3_MOE_FUSED_COMBINE=0: the old small-M epilogue (index copy + add, fp32 bmm for the weighted sum, copies)
 _FUSED_COMBINE = os.environ.get("EXL3_MOE_FUSED_COMBINE", "1") != "0"
 
+# EXL3_MOE_DEDUP=1 (default when exl3_mgemv_dedup is built): deduplicate routed experts across tokens in a
+# decode/spec-verify batch (T=2..8), loading each distinct expert's weights once instead of once per slot.
+_MOE_DEDUP = os.environ.get("EXL3_MOE_DEDUP", "1") != "0"
+_MOE_DEDUP_MIN_T = int(os.environ.get("EXL3_MOE_DEDUP_MIN_T", "2"))
+
+
+def _has_mgemv_dedup():
+    return _MOE_DEDUP and hasattr(ext, "exl3_mgemv_dedup")
+
 # multi-matrix GEMV slot limit (exl3_mgemv_try_launch: bszm <= 128); beyond it
 # exl3_mgemm would fall back to the cooperative kernel, which we never want here
 MGEMV_MAX_SLOTS = 128
@@ -82,6 +91,11 @@ class _SmallWorkspace:
         self.o = torch.empty((chunk_tokens, 1, H), dtype=f32, device=device)
         self.idx = torch.empty((1, max(S, S2)), dtype=torch.int64, device=device)
         self.w = torch.empty((chunk_tokens, 1, top_k), dtype=f32, device=device)
+        # Deduplication tables for exl3_mgemv_dedup (sized for up to 8 tokens, <4 KiB total)
+        self.u_exp = torch.empty((S,), dtype=torch.int64, device=device)
+        self.u_cnt = torch.empty((S,), dtype=torch.int32, device=device)
+        self.u_tok = torch.empty((S * min(chunk_tokens, 8),), dtype=torch.int32, device=device)
+        self.u_slot = torch.empty((S * min(chunk_tokens, 8),), dtype=torch.int32, device=device)
         # slot -> token (within chunk), and the doubled table for the combined launch
         tok = torch.arange(chunk_tokens, device=device).repeat_interleave(top_k)
         self.tok = tok
@@ -169,7 +183,95 @@ def _triton_kernels():
                 acc += wj * tl.load(d_ptr + (t * K + j) * H + offs, mask=m, other=0.0)
             tl.store(o_ptr + t * o_stride + offs, acc.to(tl.float16), mask=m)
 
-        _tk = (moe_combine, moe_slot_index, moe_route, moe_combine_shared)
+        @triton.jit
+        def moe_dedup_ids(ids_ptr, u_exp_ptr, u_cnt_ptr, u_slot_ptr,
+                          T_CONST: tl.constexpr, E: tl.constexpr, TOPK: tl.constexpr, S_PAD: tl.constexpr):
+            # Deduplicate pre-computed topk_ids [T_CONST, TOPK] -> (u_exp, u_cnt, u_slot).
+            ar = tl.arange(0, E)
+            slot_packed = tl.zeros([E], dtype=tl.int64)
+            for t in tl.static_range(T_CONST):
+                for j in tl.static_range(TOPK):
+                    eid = tl.load(ids_ptr + t * TOPK + j).to(tl.int32)
+                    nib = tl.full([E], (8 + j) << (4 * t), dtype=tl.int64)
+                    slot_packed = tl.where(ar == eid, slot_packed | nib, slot_packed)
+
+            active = (slot_packed != 0).to(tl.int32)
+            u_idx = tl.cumsum(active, axis=0) - 1
+            U = tl.sum(active, axis=0)
+            act_m = active != 0
+            tl.store(u_exp_ptr + u_idx, ar.to(tl.int64), mask=act_m)
+            cnt = tl.zeros([E], dtype=tl.int32)
+            for t in tl.static_range(T_CONST):
+                nib = ((slot_packed >> (4 * t)) & 15).to(tl.int32)
+                has_t = nib >= 8
+                slot_t = t * TOPK + (nib & 7)
+                pos = u_idx * T_CONST + cnt
+                tl.store(u_slot_ptr + pos, slot_t, mask=has_t)
+                cnt = cnt + has_t.to(tl.int32)
+            tl.store(u_cnt_ptr + u_idx, cnt, mask=act_m)
+
+            S: tl.constexpr = T_CONST * TOPK
+            s_offs = tl.arange(0, S_PAD)
+            tail_m = (s_offs >= U) & (s_offs < S)
+            tl.store(u_cnt_ptr + s_offs, tl.zeros([S_PAD], dtype=tl.int32), mask=tail_m)
+            tl.store(u_exp_ptr + s_offs, tl.full([S_PAD], -1, dtype=tl.int64), mask=tail_m)
+
+        @triton.jit
+        def moe_route_dedup(
+            logit_ptr, w_ptr, idx_ptr, u_exp_ptr, u_cnt_ptr, u_slot_ptr,
+            T_CONST: tl.constexpr, E: tl.constexpr, TOPK: tl.constexpr, S_PAD: tl.constexpr,
+            WRITE_IDX: tl.constexpr,
+        ):
+            # Single-block fused routing + deduplication for 2 <= T <= 8 tokens.
+            # Bitwise identical to moe_route + moe_dedup_ids (same fp32 softmax, NaN guard, lower-index tie break).
+            ar = tl.arange(0, E)
+            kar = tl.arange(0, TOPK)
+            slot_packed = tl.zeros([E], dtype=tl.int64)
+            S: tl.constexpr = T_CONST * TOPK
+
+            for t in tl.static_range(T_CONST):
+                lg = tl.load(logit_ptr + t * E + ar).to(tl.float32)
+                p = tl.exp(lg - tl.max(lg, 0))
+                p = p / tl.sum(p, 0)
+                p = tl.where(p == p, p, 0.0)
+                sel = tl.zeros([TOPK], dtype=tl.float32)
+                ids = tl.zeros([TOPK], dtype=tl.int64)
+                for j in tl.static_range(TOPK):
+                    v = tl.max(p, 0)
+                    i = tl.minimum(tl.min(tl.where(p == v, ar, E), 0), E - 1)
+                    sel = tl.where(kar == j, v, sel)
+                    if WRITE_IDX:
+                        ids = tl.where(kar == j, i.to(tl.int64), ids)
+                    nib = tl.full([E], (8 + j) << (4 * t), dtype=tl.int64)
+                    slot_packed = tl.where(ar == i, slot_packed | nib, slot_packed)
+                    p = tl.where(ar == i, -1.0, p)
+                sel = sel / tl.sum(sel, 0)
+                tl.store(w_ptr + t * TOPK + kar, sel)
+                if WRITE_IDX:
+                    tl.store(idx_ptr + t * TOPK + kar, ids)
+                    tl.store(idx_ptr + S + t * TOPK + kar, ids + E)
+
+            active = (slot_packed != 0).to(tl.int32)
+            u_idx = tl.cumsum(active, axis=0) - 1
+            U = tl.sum(active, axis=0)
+            act_m = active != 0
+            tl.store(u_exp_ptr + u_idx, ar.to(tl.int64), mask=act_m)
+            cnt = tl.zeros([E], dtype=tl.int32)
+            for t in tl.static_range(T_CONST):
+                nib = ((slot_packed >> (4 * t)) & 15).to(tl.int32)
+                has_t = nib >= 8
+                slot_t = t * TOPK + (nib & 7)
+                pos = u_idx * T_CONST + cnt
+                tl.store(u_slot_ptr + pos, slot_t, mask=has_t)
+                cnt = cnt + has_t.to(tl.int32)
+            tl.store(u_cnt_ptr + u_idx, cnt, mask=act_m)
+
+            s_offs = tl.arange(0, S_PAD)
+            tail_m = (s_offs >= U) & (s_offs < S)
+            tl.store(u_cnt_ptr + s_offs, tl.zeros([S_PAD], dtype=tl.int32), mask=tail_m)
+            tl.store(u_exp_ptr + s_offs, tl.full([S_PAD], -1, dtype=tl.int64), mask=tail_m)
+
+        _tk = (moe_combine, moe_slot_index, moe_route, moe_combine_shared, moe_dedup_ids, moe_route_dedup)
     return _tk
 
 
@@ -330,6 +432,13 @@ class Exl3Experts:
         return 1 <= T <= self.chunk_tokens and self.gu_fusable and 2 * T * self.top_k <= MGEMV_MAX_SLOTS \
             and (self.E & (self.E - 1)) == 0 and (self.top_k & (self.top_k - 1)) == 0
 
+    def _can_dedup(self, T: int) -> bool:
+        S = T * self.top_k
+        return (_has_mgemv_dedup() and _MOE_DEDUP_MIN_T <= T <= 8 and self.top_k <= 8
+                and self.gu_fusable and 2 * S <= MGEMV_MAX_SLOTS
+                and (self.E & (self.E - 1)) == 0
+                and (self.cb_gate[0] != self.cb_gate[1]) and (self.cb_down[0] != self.cb_down[1]))
+
     def forward_decode(self, x, router_logits, shared, shared_gate_w, out=None):
         """Whole MoE layer output for a few tokens (decode): routing from the router's logits (softmax, top-k,
         renormalized), the routed experts, and the shared expert's output `shared` [T, H] scaled by
@@ -346,14 +455,69 @@ class Exl3Experts:
         w = ws.w[:T].view(T, k)
         lg = router_logits if router_logits.is_contiguous() else router_logits.contiguous()
         tk = _triton_kernels()
+        if self._can_dedup(T):
+            s_pad = max(16, 1 << (S - 1).bit_length())
+            u_exp, u_cnt = ws.u_exp[:S], ws.u_cnt[:S]
+            u_slot = ws.u_slot[:S * T].view(S, T)
+            tk[5][(1,)](lg, w, ws.idx, u_exp, u_cnt, u_slot,
+                        T_CONST=T, E=self.E, TOPK=k, S_PAD=s_pad, WRITE_IDX=True, num_warps=4)
+            self._chunk_small_dedup(x, w, out, ws.idx[0, :2 * S], u_exp, u_cnt, u_slot,
+                                    shared=(shared, x, shared_gate_w))
+            return out
         tk[2][(T,)](lg, w, ws.idx, S, E=self.E, TOPK=k, DOUBLE=True)
         self._chunk_small(x, None, w, out, routed=True, shared=(shared, x, shared_gate_w))
         return out
+
+    def _chunk_small_dedup(self, x, w, out, flat_ids, u_exp, u_cnt, u_slot, shared=None):
+        ws, k, E, H, I = self.ws, self.top_k, self.E, self.H, self.I
+        T = x.shape[0]
+        S = T * k
+        mcg_g, mul1_g = self.cb_gate
+        mcg_d, mul1_d = self.cb_down
+        gu = ws.gu[:2 * S]
+        ext.exl3_mgemv_dedup(
+            x, self.ptr_gu[0], gu.view(2 * S, I), self.ptr_gu[1], ws.xs_had[:2 * S].view(2 * S, H),
+            self.ptr_gu[2], flat_ids, u_exp, u_cnt, u_slot, True, E, k, self.K_gate, mcg_g, mul1_g)
+        g, u = gu[:S], gu[S:2 * S]
+        act = ws.act[:S]
+        ext.silu_mul(g, u, act, self.act_limit)
+        d = ws.d[:S]
+        pd = self.ptr["down"]
+        ext.exl3_mgemv_dedup(
+            act.view(S, I), pd[0], d.view(S, H), pd[1], ws.act_had[:S].view(S, I),
+            pd[2], flat_ids[:S], u_exp, u_cnt, u_slot, False, 0, k, self.K_down, mcg_d, mul1_d)
+        if shared is not None:
+            sh, xs, gw = shared
+            BLOCK = 256
+            _triton_kernels()[3][(T, triton_cdiv(H, BLOCK))](
+                d, w, out, sh, xs, gw, H, out.stride(0), sh.stride(0), xs.stride(0),
+                K=k, BLOCK=BLOCK, HP=1 << (H - 1).bit_length())
+            return
+        if _FUSED_COMBINE and out.stride(-1) == 1:
+            BLOCK = 256
+            _triton_kernels()[0][(T, triton_cdiv(H, BLOCK))](d, w.contiguous(), out, H, out.stride(0),
+                                                             K=k, BLOCK=BLOCK)
+            return
+        wv = ws.w[:T]
+        wv.view(T, k).copy_(w)
+        o = ws.o[:T]
+        torch.bmm(wv, d.view(T, k, H), out=o)
+        out.copy_(o.view(T, H))
 
     def _chunk_small(self, x, ids, w, out, routed=False, shared=None):
         ws, k, E, H, I = self.ws, self.top_k, self.E, self.H, self.I
         T = x.shape[0]
         S = T * k
+        if not routed and self._can_dedup(T):
+            ids_flat = ids.reshape(1, S)
+            _slot_index(ids_flat, ws.idx, S, E, True)
+            s_pad = max(16, 1 << (S - 1).bit_length())
+            u_exp, u_cnt = ws.u_exp[:S], ws.u_cnt[:S]
+            u_slot = ws.u_slot[:S * T].view(S, T)
+            _triton_kernels()[4][(1,)](ws.idx[0, :S], u_exp, u_cnt, u_slot,
+                                       T_CONST=T, E=E, TOPK=k, S_PAD=s_pad, num_warps=4)
+            self._chunk_small_dedup(x, w, out, ws.idx[0, :2 * S], u_exp, u_cnt, u_slot, shared=shared)
+            return
         mcg_g, mul1_g = self.cb_gate
         mcg_u, mul1_u = self.cb_up
         mcg_d, mul1_d = self.cb_down

@@ -35,10 +35,12 @@ def _has_mr(E):
     return hasattr(E, "exl3_gemv_mr")
 
 
-# rows 2..MRF_MAX use the fused multi-row GEMV (fork patch 0006: both Hadamards in the kernel, mcg or mul1, one
-# launch per call; each row bitwise == the m=1 path). EXL3_MR_FUSED=0 restores the previous dispatch.
-MRF_MAX = 8
+# rows 2..MRF_MAX use the fused multi-row GEMV (fork patch 0006 + streaming-LDS extension up to M=16: both
+# Hadamards in the kernel, mcg or mul1, one launch per call; each row bitwise == the m=1 path).
+# Extensions limited to M<=8 decline M>8 and fall through cleanly. EXL3_MR_FUSED=0 restores previous dispatch.
+MRF_MAX = int(os.environ.get("EXL3_MRF_MAX", "16"))
 _MRF_ON = os.environ.get("EXL3_MR_FUSED", "1") != "0"
+_MRF_HETERO = os.environ.get("EXL3_MRF_HETERO", "1") != "0"
 _mr_counters: dict = {}
 
 
@@ -60,6 +62,10 @@ def _gemv_groups_ok(E, k, widths, K, mcg, mul1):
 
 def _has_mrf(E):
     return _MRF_ON and hasattr(E, "exl3_gemv_mr_fused")
+
+
+def _has_mrf_hetero(E):
+    return _MRF_HETERO and bool(getattr(E, "EXL3_GEMV_MR_FUSED_HETERO", False))
 
 
 def reserve_mr_counters(device):
@@ -199,13 +205,16 @@ def exl3_linear_groups(x: torch.Tensor, trellis: list[torch.Tensor], suh: list[t
         return y.view(*x.shape[:-1], n0)
     if M <= MRF_MAX and _has_mrf(E) and all(E.exl3_gemv_mr_fused_supported(M, k, w, kk, mcg, mul1)
                                              for w, kk in zip(widths, K)):
-        # fused multi-row GEMV, grouped exactly as the unfused path below (same split-K wave counts)
+        # fused multi-row GEMV: homogeneous groups match the m=1 path's split-K wave counts; when the
+        # extension supports heterogeneous widths (flat-block dispatch), also merge unequal widths sharing K
+        # (in_proj_qkv + in_proj_z, QSA q+k+v, lm_head column groups) into a single launch.
         bszm = ng if ptrs_trellis is not None else 1
         counters = reserve_mr_counters(x.device)
+        hetero = _has_mrf_hetero(E)
         i, n0 = 0, 0
         while i < ng:
             j = i + 1
-            while j < ng and j - i < 4 and K[j] == K[i] and widths[j] == widths[i]:
+            while j < ng and j - i < 4 and K[j] == K[i] and (hetero or widths[j] == widths[i]):
                 j += 1
             ok = E.exl3_gemv_mr_fused(x2, list(trellis[i:j]), y[:, n0:], list(suh[i:j]), list(svh[i:j]), K[i],
                                       mcg, mul1, bszm, counters)
