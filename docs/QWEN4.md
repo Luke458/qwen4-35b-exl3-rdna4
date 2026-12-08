@@ -647,9 +647,9 @@ All are on by default and each has a `=0` switch. Measurements (2026-12-08; offl
 
 Steps per module, offline at 64k: MoE 73.6 -> 79.6; then q/k kernel 82.4 -> 87.0 and norm 82.4 -> 89.1, both
 90.7; HC up-mix 88.2 -> 90.9; patch 0005's dense input rotation 89.6 -> 91.7 and its expert rotations -> 98.8.
-MTP no longer pays: it verifies two tokens per step by running each weight GEMV once per row, so a step costs
-nearly two plain steps, and the fusions only shortened the plain step. Two-sequence steps gain little from patch
-0005 for the same reason (their dense GEMVs take the multi-row path, which keeps its separate transforms).
+MTP no longer paid at this point: it verified two tokens per step by running each weight GEMV once per row, so a
+step cost nearly two plain steps, and the fusions only shortened the plain step. Two-sequence steps gained little
+from patch 0005 for the same reason. Patch 0006 fixed both ([below](#multi-row-verify-fork-patch-0006)).
 
 Quality: KL against fp16 KV over the 36 probes is 0.01550 with all four (top-1 97.11%), against 0.01593 (97.04%)
 before; the kernels keep the original fp16 rounding points, and the fused q/k kernel differs from the eager
@@ -734,13 +734,14 @@ Speed on the served checkpoint (same bench, fast mode, two interleaved rounds):
 | MTP, 2 drafts | 95.3 tok/s | 2.28 |
 | MTP, 3 drafts | 85.2 tok/s | 2.57 |
 
-Each extra draft costs ~0.6 of a plain step, mostly the verify step running the rowwise GEMV path per row.
+Each extra draft cost ~0.6 of a plain step, mostly the verify step running the rowwise GEMV path per row; fork patch
+0006 removed most of that ([below](#multi-row-verify-fork-patch-0006)).
 All profiles were re-checked on the served checkpoint through `serve-qwen4.sh` (2026-12-08, short prompts: chat,
 tool call, decode bench, an image for vision-256k-host): 256k-host 90.6 tok/s, 64k 100.0, mtp1-64k 97.3
 (acceptance 1.67-1.74), mtp1-128k-host 92.9, 2x64k-host 88.8 combined. The new head is ~50 MiB larger (EXL3 fc
 projections, dense hyper-connection mixes, more bits); the MTP profiles' peaks in the launcher add that to the
 long-prompt measurements made with the old head. Code
-and maths prompts reach 108-114 tok/s with 2 drafts, prose falls to ~82. The MTP profiles keep 1 draft.
+and maths prompts reach 108-114 tok/s with 2 drafts, prose falls to ~82 (all before patch 0006).
 
 **Two speed modes.** Identical decode runs come out at either ~99 or ~81-86 tok/s; within a slow run the speed
 also varies by prompt. Per-kernel GPU time is the same in both (9.56 ms per token, torch profiler), and GPU clocks
@@ -749,6 +750,41 @@ kernels. Ruled out: SMT placement (`taskset -c 0-5`) and the watchdog's `rocm-sm
 sysfs counter anyway). Slow runs cluster in time windows (most runs between 11:03 and 11:31 and between 11:43 and
 12:00 were slow) while the GPU is idle between our jobs, which points at other load on the machine. Speed comparisons
 here come from interleaved runs within one mode.
+
+## Multi-row verify (fork patch 0006)
+
+MTP's verify step and a two-sequence decode step run the model on 2-4 tokens at once. The plugin ran each dense
+EXL3 GEMV once per token for those (the fork's multi-row GEMV of patch 0002 took only the `mul1` codebook, and
+the checkpoint is `mcg`), each with its own Hadamard kernels. Patch 0006
+(`vllm_plugin/patches/exl3-fork/0006-gemv-mr-fused.patch`) adds `exl3_gemv_mr_fused`: 2-8 rows, `mcg` or `mul1`,
+one launch per call. Every block rotates all rows' inputs into LDS (60 KiB limit, so k = 4096 takes up to 6 rows),
+reads each weight tile once for all rows, and the last block of each 128-column group applies the output rotation
+for every row (completion counters, a 64 KiB int32 buffer the plugin allocates at load time, outside graph
+capture). It uses the m = 1 GEMV's arithmetic and split-K decision, so every row is bitwise equal to the m = 1 path:
+37/37 cases on the checkpoint's tensors (`experiments/0030-vllm-main/test_mr_fused.py`: lm_head, GDN, attention,
+indexer, shared expert, MTP head, grouped gate/up; m = 2, 3, 4, 8). Per call it is 2-4x faster than one GEMV per
+row (lm_head at m = 4: 2,507 -> 733 us; q_proj 95 -> 36 us). `EXL3_MR_FUSED=0` restores the previous dispatch;
+an extension without the patch falls back automatically. The routed experts already had their own multi-token path.
+
+Offline, 32k context, 6 prompts x 512 tokens, two interleaved rounds (the first in the slow mode, the second fast),
+build before -> after:
+
+| setup | slow round | fast round | tokens per step |
+|---|---:|---:|---:|
+| plain | 84.2 | 99.1 | 1 |
+| MTP, 1 draft | 88.0 -> **126.9** | 99.7 -> **126.6** | 1.78 |
+| MTP, 2 drafts | 83.6 -> **136.8** | 94.5 -> **136.0** | 2.28 |
+| MTP, 3 drafts | 81.9 -> 118.6 | 84.7 -> 118.6 | 2.57 |
+
+Draft and acceptance counts are identical before and after (1,728 drafts / 1,341 accepted at 1 draft), as bitwise
+equality requires. A step costs 14.0 ms with 1 draft, 16.7 ms with 2 and 21.7 ms with 3, against 10.1 ms plain;
+the jump to 3 drafts is not yet profiled. The patched runs came out the same in both rounds (126.9 and 126.6).
+
+Server (`serve-qwen4.sh`, short prompts, same requests as the re-check above): mtp1-64k 97.3 -> 123.6 tok/s,
+mtp1-128k-host 92.9 -> 115.3, 2x64k-host 88.8 -> 139.2 combined, 64k 100.0 -> 99.3 (unchanged: one-token steps do
+not use it). Same outputs and acceptance; server peaks within 130 MiB of the earlier runs. Two drafts are faster
+still offline (136 tok/s) but need more K/V for the draft slots than the 64k profiles leave; the MTP profiles keep
+one draft for now.
 
 ## Open issues
 

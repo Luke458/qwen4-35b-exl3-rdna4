@@ -494,10 +494,11 @@ class Exl3LinearMethod(LinearMethodBase):
         if isinstance(layer, ParallelLMHead) and self._drafting:
             _split_lm_head_for_draft(layer)
             ng = len(layer.exl3_n)
-        from .ops import reserve_weight_buffer
+        from .ops import reserve_mr_counters, reserve_weight_buffer
         k = layer.exl3_trellis_0.shape[0] * 16
         dev = layer.exl3_trellis_0.device
         reserve_weight_buffer(dev, max(k * min(n, ops_slice_n()) for n in layer.exl3_n))
+        reserve_mr_counters(dev)
         # grouped M=1 path (exl3_mgemm) for modules whose groups share K and width (gate/up)
         layer.exl3_mgemm_ptrs = None
         if ng > 1 and len(set(layer.exl3_K)) == 1 and len(set(layer.exl3_n)) == 1 \

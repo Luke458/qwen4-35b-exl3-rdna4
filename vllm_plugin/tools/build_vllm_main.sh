@@ -232,12 +232,17 @@ else
 fi
 
 # ---------------------------------------------------------------- 8. kernel extension
+# the "applied <patch> <sha256/16>" lines build_ext_native.sh writes to patches.txt, for the patches in this checkout
+ext_patches() {
+  for p in "$PLUGIN"/patches/exl3-fork/*.patch; do echo "applied $(basename "$p") $(sha256sum "$p" | cut -c1-16)"; done
+}
 step "8/8 kernel extension (exllamav3_ext for torch $TORCH_VERSION)"
 if [ "$SKIP_EXT" = 1 ]; then
   skip "skipped (--skip-ext)"
 elif [ "$FORCE_EXT" = 0 ] && ls "$EXL3_EXT_DIR"/exllamav3_ext*.so >/dev/null 2>&1 \
-     && grep -qx "torch $TORCH_VERSION .*" "$EXL3_EXT_DIR/torch.txt" 2>/dev/null; then
-  skip "$EXL3_EXT_DIR has an extension built against torch $TORCH_VERSION (--force-ext rebuilds)"
+     && grep -qx "torch $TORCH_VERSION .*" "$EXL3_EXT_DIR/torch.txt" 2>/dev/null \
+     && [ "$(grep '^applied ' "$EXL3_EXT_DIR/patches.txt" 2>/dev/null)" = "$(ext_patches)" ]; then
+  skip "$EXL3_EXT_DIR has an extension built against torch $TORCH_VERSION with the current patches (--force-ext rebuilds)"
 elif checking; then
   would "vllm_plugin/tools/build_ext_native.sh $EXL3_EXT_DIR $PY"
 else

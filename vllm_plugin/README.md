@@ -140,6 +140,12 @@ the separate kernels; `EXL3_GEMV_FUSED_HAD_IN=0`, `EXL3_MGEMV_FUSED_HAD_IN=0` an
 switch the parts off, `EXL3_GEMV_FUSED_HAD_IN_MAX_TILES` caps the first by output width. An extension built
 before it still works; decode is ~10% slower.
 
+Patch 0006 (`0006-gemv-mr-fused.patch`) adds `exl3_gemv_mr_fused`, the multi-row GEMV for 2-8 tokens (MTP verify,
+two sequences) with both Hadamard transforms inside, for `mcg` and `mul1`; each row is bitwise equal to the m = 1
+path. `ops.py` uses it for dense linears at 2-8 rows (`EXL3_MR_FUSED=0` switches it off) with a counter buffer
+allocated at load time. MTP decode 97 -> 124 tok/s (`mtp1-64k`), two requests 89 -> 139 tok/s combined. An
+extension without it still works.
+
 The kernel extension must include `patches/exl3-fork/0004-block-reduce-broadcast-lane0.patch`: without it the
 gated shared-expert merge is wrong on AMD and MoE outputs are 20-40% off (see `docs/QWEN4.md`, finding 1).
 

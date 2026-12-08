@@ -35,6 +35,26 @@ def _has_mr(E):
     return hasattr(E, "exl3_gemv_mr")
 
 
+# rows 2..MRF_MAX use the fused multi-row GEMV (fork patch 0006: both Hadamards in the kernel, mcg or mul1, one
+# launch per call; each row bitwise == the m=1 path). EXL3_MR_FUSED=0 restores the previous dispatch.
+MRF_MAX = 8
+_MRF_ON = os.environ.get("EXL3_MR_FUSED", "1") != "0"
+_mr_counters: dict = {}
+
+
+def _has_mrf(E):
+    return _MRF_ON and hasattr(E, "exl3_gemv_mr_fused")
+
+
+def reserve_mr_counters(device):
+    """Completion counters of the fused multi-row GEMV: allocated (zeroed) at load time, never during capture.
+    4 groups x 4096 128-column groups covers every Qwen4 module (lm_head: 1,940)."""
+    device = torch.device(device)
+    if device not in _mr_counters:
+        _mr_counters[device] = torch.zeros(4 * 4096, dtype=torch.int32, device=device)
+    return _mr_counters[device]
+
+
 # EXL3_DEBUG_MEM=N: log torch allocator stats every N embedding calls (eager steps only)
 _DEBUG_MEM = int(os.environ.get("EXL3_DEBUG_MEM", "0"))
 _DEBUG_MEM_STATE = {"n": 0}
@@ -85,6 +105,9 @@ def exl3_linear(x: torch.Tensor, trellis: torch.Tensor, suh: torch.Tensor, svh: 
     if M <= GEMM_MAX_ROWS:
         xh = torch.empty_like(x2)
         E.exl3_gemm(x2, trellis, y, suh, xh, svh, -1, mcg, mul1, 0)
+    elif M <= MRF_MAX and _has_mrf(E) and E.exl3_gemv_mr_fused(x2, [trellis], y, [suh], [svh], K, mcg, mul1, 1,
+                                                                reserve_mr_counters(x.device)):
+        pass  # launched (returns False, launching nothing, for shapes it does not take)
     elif M <= MR_MAX and _has_mr(E) and E.exl3_gemv_mr_supported(M, k, n, K, mcg, mul1):
         # decode-once multi-row GEMV: each row bitwise == the m=1 GEMV (spec-decode verify)
         E.exl3_gemv_mr(x2, trellis, y, suh, torch.empty_like(x2), svh, K, mcg, mul1)
@@ -154,6 +177,22 @@ def exl3_linear_groups(x: torch.Tensor, trellis: list[torch.Tensor], suh: list[t
         for t, su, sv, w in zip(trellis, suh, svh, widths):
             E.exl3_gemm(x2, t, y[:, n0:n0 + w], su, xh, sv, -1, mcg, mul1, 0)
             n0 += w
+        return y.view(*x.shape[:-1], n0)
+    if M <= MRF_MAX and _has_mrf(E) and all(E.exl3_gemv_mr_fused_supported(M, k, w, kk, mcg, mul1)
+                                             for w, kk in zip(widths, K)):
+        # fused multi-row GEMV, grouped exactly as the unfused path below (same split-K wave counts)
+        bszm = ng if ptrs_trellis is not None else 1
+        counters = reserve_mr_counters(x.device)
+        i, n0 = 0, 0
+        while i < ng:
+            j = i + 1
+            while j < ng and j - i < 4 and K[j] == K[i] and widths[j] == widths[i]:
+                j += 1
+            ok = E.exl3_gemv_mr_fused(x2, list(trellis[i:j]), y[:, n0:], list(suh[i:j]), list(svh[i:j]), K[i],
+                                      mcg, mul1, bszm, counters)
+            assert ok, "exl3rocm: fused multi-row GEMV declined a supported shape"
+            n0 += sum(widths[i:j])
+            i = j
         return y.view(*x.shape[:-1], n0)
     if M <= MR_MAX and _has_mr(E) and all(E.exl3_gemv_mr_supported(M, k, w, kk, mcg, mul1)
                                            for w, kk in zip(widths, K)):
