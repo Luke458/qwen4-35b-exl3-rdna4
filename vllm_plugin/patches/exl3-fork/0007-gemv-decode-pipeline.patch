@@ -1,0 +1,617 @@
+diff --git a/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh b/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh
+index b6bad24..8cfb1ab 100644
+--- a/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh
++++ b/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh
+@@ -14,6 +14,83 @@ __device__ inline half hreduce(half2 x)
+     return __hadd(__low2half(x), __high2half(x));
+ }
+ 
++#if defined(__HIP_PLATFORM_AMD__)
++// patch 0007 (ROCm): the xor-lane butterflies with DPP (xor 1, 2: quad_perm; xor 4, 8: row_xmask) and v_permlanex16
++// (xor 16) instead of __shfl_xor, which HIP lowers to an LDS ds_bpermute round trip per 32-bit value and level (a
++// 128-element rotation was 20 of them, each a dependent ~100-cycle wait). VALU-only now, and the DPP forms fold into
++// the add. Same sign flip and the same fp32 / fp16 add per level as below, so bitwise the same.
++template <int I>
++__device__ __forceinline__ uint32_t exl3_xor_lane(uint32_t v)
++{
++    if constexpr (I == 1)  return (uint32_t) __builtin_amdgcn_update_dpp(0, (int) v, 0xB1, 0xF, 0xF, false);   // quad_perm [1,0,3,2]
++    if constexpr (I == 2)  return (uint32_t) __builtin_amdgcn_update_dpp(0, (int) v, 0x4E, 0xF, 0xF, false);   // quad_perm [2,3,0,1]
++    if constexpr (I == 4)  return (uint32_t) __builtin_amdgcn_update_dpp(0, (int) v, 0x164, 0xF, 0xF, false);  // row_xmask:4
++    if constexpr (I == 8)  return (uint32_t) __builtin_amdgcn_update_dpp(0, (int) v, 0x168, 0xF, 0xF, false);  // row_xmask:8
++    if constexpr (I == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
++    return v;
++}
++
++template <int I>
++__device__ __forceinline__ float exl3_had_level_f(float h, const int lane_id)
++{
++    const float p = __uint_as_float(exl3_xor_lane<I>(__float_as_uint(h)));
++    const uint32_t sfm = (uint32_t) (-static_cast<int32_t>(lane_id & I) >> 31);
++    return __uint_as_float(__float_as_uint(h) ^ (sfm & 0x80000000u)) + p;
++}
++
++template <int I>
++__device__ __forceinline__ half2 exl3_had_level_h2(half2 v, const int lane_id)
++{
++    const uint32_t vu = __builtin_bit_cast(uint32_t, v);
++    const half2 pv = __builtin_bit_cast(half2, exl3_xor_lane<I>(vu));
++    const uint32_t sfm = (uint32_t) (-static_cast<int32_t>(lane_id & I) >> 31);
++    return __hadd2(__builtin_bit_cast(half2, vu ^ (sfm & 0x80008000u)), pv);
++}
++
++#define EXL3_HAD_LEVELS_F(h) \
++    h = exl3_had_level_f<1>(h, lane_id); h = exl3_had_level_f<2>(h, lane_id); h = exl3_had_level_f<4>(h, lane_id); \
++    h = exl3_had_level_f<8>(h, lane_id); h = exl3_had_level_f<16>(h, lane_id);
++
++__device__ inline void shuffle_had_f4x32(float& h0, float& h1, float& h2, float& h3, const int lane_id)
++{
++    // level by level across the four values (independent chains between the dependent levels)
++    h0 = exl3_had_level_f<1>(h0, lane_id); h1 = exl3_had_level_f<1>(h1, lane_id);
++    h2 = exl3_had_level_f<1>(h2, lane_id); h3 = exl3_had_level_f<1>(h3, lane_id);
++    h0 = exl3_had_level_f<2>(h0, lane_id); h1 = exl3_had_level_f<2>(h1, lane_id);
++    h2 = exl3_had_level_f<2>(h2, lane_id); h3 = exl3_had_level_f<2>(h3, lane_id);
++    h0 = exl3_had_level_f<4>(h0, lane_id); h1 = exl3_had_level_f<4>(h1, lane_id);
++    h2 = exl3_had_level_f<4>(h2, lane_id); h3 = exl3_had_level_f<4>(h3, lane_id);
++    h0 = exl3_had_level_f<8>(h0, lane_id); h1 = exl3_had_level_f<8>(h1, lane_id);
++    h2 = exl3_had_level_f<8>(h2, lane_id); h3 = exl3_had_level_f<8>(h3, lane_id);
++    h0 = exl3_had_level_f<16>(h0, lane_id); h1 = exl3_had_level_f<16>(h1, lane_id);
++    h2 = exl3_had_level_f<16>(h2, lane_id); h3 = exl3_had_level_f<16>(h3, lane_id);
++}
++
++__device__ inline void shuffle_had_f2x32(float& v, float& w, const int lane_id)
++{
++    v = exl3_had_level_f<1>(v, lane_id);  w = exl3_had_level_f<1>(w, lane_id);
++    v = exl3_had_level_f<2>(v, lane_id);  w = exl3_had_level_f<2>(w, lane_id);
++    v = exl3_had_level_f<4>(v, lane_id);  w = exl3_had_level_f<4>(w, lane_id);
++    v = exl3_had_level_f<8>(v, lane_id);  w = exl3_had_level_f<8>(w, lane_id);
++    v = exl3_had_level_f<16>(v, lane_id); w = exl3_had_level_f<16>(w, lane_id);
++}
++
++__device__ inline float shuffle_had_fx32(float v, const int lane_id)
++{
++    EXL3_HAD_LEVELS_F(v)
++    return v;
++}
++
++__device__ inline half2 shuffle_had_h2x32(half2 v, int lane_id)
++{
++    v = exl3_had_level_h2<1>(v, lane_id);
++    v = exl3_had_level_h2<2>(v, lane_id);
++    v = exl3_had_level_h2<4>(v, lane_id);
++    v = exl3_had_level_h2<8>(v, lane_id);
++    v = exl3_had_level_h2<16>(v, lane_id);
++    return v;
++}
++#else
+ __device__ inline void shuffle_had_f4x32(float& h0, float& h1, float& h2, float& h3, const int lane_id)
+ {
+     #pragma unroll
+@@ -88,6 +165,8 @@ __device__ inline half2 shuffle_had_h2x32(half2 v, int lane_id)
+     return v;
+ }
+ 
++#endif  // __HIP_PLATFORM_AMD__
++
+ // Half vector, half scales
+ 
+ template <bool pre_scale, bool post_scale>
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/codebook_rdna.hip.h b/exllamav3/exllamav3_ext/rocm/quant/codebook_rdna.hip.h
+index ff268e0..e9e26de 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/codebook_rdna.hip.h
++++ b/exllamav3/exllamav3_ext/rocm/quant/codebook_rdna.hip.h
+@@ -191,6 +191,80 @@ __device__ inline half2 decode_3inst_2(uint32_t x0, uint32_t x1)
+     }
+ }
+ 
++// patch 0007: decode 8 trellis windows (4 weight pairs) at once; mcg in hand-scheduled gfx12 true16 instructions.
++//   hash   x = s * 0xCBAC1FED (mod 2^32), s = low 16 bits of the window word:
++//            v_mad_u32_u16 x, s, 0x1fed, 0         x = s * 0x1FED (exact, < 2^29)
++//            v_mad_u16     x.h, s.l, 0xcbac, x.h   x.hi += s * 0xCBAC (mod 2^16): the high half of the full product
++//   lop3   v_bfi_b32 x, x, b ^ c, c                 = (~x & c) | (x & (b ^ c)), codebook_lop3
++//   sum    v_add_f16 r.l, x0.l, x0.h ; v_add_f16 r.h, x1.l, x1.h
++// The same 32-bit hash and the same two fp16 additions as decode_3inst_2<1>, so the weights are bitwise the same:
++// 4 full-rate VALU ops per weight where LLVM emitted a quarter-rate v_mul_lo_u32, a v_bfi_b32 and three v_mov_b16 +
++// one v_pk_add_f16 per pair. One block, each step over all 8 words: on RDNA4 a VALU op that reads a result issued
++// fewer than ~4 slots earlier stalls the SIMD (other waves cannot issue: 1/4 rate at distance 1, measured), and the
++// compiler's s_delay_alu hints do not cover inline asm, so every dependency here is 4-8 instructions apart.
++// The u16 multiplies ignore the window words' upper bits, so callers need not mask them.
++#ifndef EXL3_MCG_ASM
++#define EXL3_MCG_ASM 1
++#endif
++
++template <int cb>
++__device__ __forceinline__ void decode_3inst_8(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32_t w4,
++                                               uint32_t w5, uint32_t w6, uint32_t w7, half2& d01, half2& d23,
++                                               half2& d45, half2& d67)
++{
++#if EXL3_MCG_ASM
++    if constexpr (cb == 1)
++    {
++        uint32_t x0, x1, x2, x3, x4, x5, x6, x7, r0, r1, r2, r3;
++        asm("v_mad_u32_u16 %[x0], %[s0], 0x1fed, 0\n\t"
++            "v_mad_u32_u16 %[x1], %[s1], 0x1fed, 0\n\t"
++            "v_mad_u32_u16 %[x2], %[s2], 0x1fed, 0\n\t"
++            "v_mad_u32_u16 %[x3], %[s3], 0x1fed, 0\n\t"
++            "v_mad_u32_u16 %[x4], %[s4], 0x1fed, 0\n\t"
++            "v_mad_u32_u16 %[x5], %[s5], 0x1fed, 0\n\t"
++            "v_mad_u32_u16 %[x6], %[s6], 0x1fed, 0\n\t"
++            "v_mad_u32_u16 %[x7], %[s7], 0x1fed, 0\n\t"
++            "v_mad_u16 %[x0].h, %[s0].l, 0xcbac, %[x0].h\n\t"
++            "v_mad_u16 %[x1].h, %[s1].l, 0xcbac, %[x1].h\n\t"
++            "v_mad_u16 %[x2].h, %[s2].l, 0xcbac, %[x2].h\n\t"
++            "v_mad_u16 %[x3].h, %[s3].l, 0xcbac, %[x3].h\n\t"
++            "v_mad_u16 %[x4].h, %[s4].l, 0xcbac, %[x4].h\n\t"
++            "v_mad_u16 %[x5].h, %[s5].l, 0xcbac, %[x5].h\n\t"
++            "v_mad_u16 %[x6].h, %[s6].l, 0xcbac, %[x6].h\n\t"
++            "v_mad_u16 %[x7].h, %[s7].l, 0xcbac, %[x7].h\n\t"
++            "v_bfi_b32 %[x0], %[x0], %[bc], 0x3b603b60\n\t"
++            "v_bfi_b32 %[x1], %[x1], %[bc], 0x3b603b60\n\t"
++            "v_bfi_b32 %[x2], %[x2], %[bc], 0x3b603b60\n\t"
++            "v_bfi_b32 %[x3], %[x3], %[bc], 0x3b603b60\n\t"
++            "v_bfi_b32 %[x4], %[x4], %[bc], 0x3b603b60\n\t"
++            "v_bfi_b32 %[x5], %[x5], %[bc], 0x3b603b60\n\t"
++            "v_bfi_b32 %[x6], %[x6], %[bc], 0x3b603b60\n\t"
++            "v_bfi_b32 %[x7], %[x7], %[bc], 0x3b603b60\n\t"
++            "v_add_f16 %[r0].l, %[x0].l, %[x0].h\n\t"
++            "v_add_f16 %[r1].l, %[x2].l, %[x2].h\n\t"
++            "v_add_f16 %[r2].l, %[x4].l, %[x4].h\n\t"
++            "v_add_f16 %[r3].l, %[x6].l, %[x6].h\n\t"
++            "v_add_f16 %[r0].h, %[x1].l, %[x1].h\n\t"
++            "v_add_f16 %[r1].h, %[x3].l, %[x3].h\n\t"
++            "v_add_f16 %[r2].h, %[x5].l, %[x5].h\n\t"
++            "v_add_f16 %[r3].h, %[x7].l, %[x7].h"
++            : [r0] "=&v"(r0), [r1] "=&v"(r1), [r2] "=&v"(r2), [r3] "=&v"(r3),
++              [x0] "=&v"(x0), [x1] "=&v"(x1), [x2] "=&v"(x2), [x3] "=&v"(x3),
++              [x4] "=&v"(x4), [x5] "=&v"(x5), [x6] "=&v"(x6), [x7] "=&v"(x7)
++            : [s0] "v"(w0), [s1] "v"(w1), [s2] "v"(w2), [s3] "v"(w3),
++              [s4] "v"(w4), [s5] "v"(w5), [s6] "v"(w6), [s7] "v"(w7), [bc] "s"(0x8fff8fffu ^ 0x3b603b60u));
++        half2_uint32 h0(r0), h1(r1), h2(r2), h3(r3);
++        d01 = h0.as_half2; d23 = h1.as_half2; d45 = h2.as_half2; d67 = h3.as_half2;
++        return;
++    }
++#endif
++    d01 = decode_3inst_2<cb>(w0 & 0xffff, w1 & 0xffff);
++    d23 = decode_3inst_2<cb>(w2 & 0xffff, w3 & 0xffff);
++    d45 = decode_3inst_2<cb>(w4 & 0xffff, w5 & 0xffff);
++    d67 = decode_3inst_2<cb>(w6 & 0xffff, w7 & 0xffff);
++}
++
++
+ template <int cb>
+ __device__ inline float decode_3inst_f(uint64_t x)
+ {
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_dq_rdna.hip.h b/exllamav3/exllamav3_ext/rocm/quant/exl3_dq_rdna.hip.h
+index 9108ef7..7ef33c7 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_dq_rdna.hip.h
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_dq_rdna.hip.h
+@@ -18,6 +18,33 @@ struct Exl3BufWords
+     }
+ };
+ 
++// patch 0007: pointer adapters for the software-pipelined GEMV loop. dq_* read their words through operator[] in a
++// fixed order, so Exl3WordRec records each loaded word in call order and Exl3WordSeq replays them; the counter
++// folds to constants once everything is inlined.
++struct Exl3WordRec
++{
++    Exl3BufWords bw;
++    uint32_t* out;
++    int* n;
++    __device__ __forceinline__ uint32_t operator[](uint32_t i) const
++    {
++        const uint32_t v = bw[i];
++        out[(*n)++] = v;
++        return v;
++    }
++};
++
++struct Exl3WordSeq
++{
++    const uint32_t* w;
++    int* n;
++    __device__ __forceinline__ uint32_t operator[](uint32_t) const { return w[(*n)++]; }
++};
++
++#ifndef EXL3_GEMV_PREFETCH
++#define EXL3_GEMV_PREFETCH 1
++#endif
++
+ __device__ __forceinline__ __amdgpu_buffer_rsrc_t exl3_make_rsrc(const void* p)
+ {
+     return __builtin_amdgcn_make_buffer_rsrc((void*) p, 0, 0x7fffffff, 0x31004000);
+@@ -70,6 +97,37 @@ __device__ __forceinline__ half2 dq2(P ptr, int t_offset)
+     return decode_3inst_2<cb>(w0, w1);
+ }
+ 
++template <int bits, typename P>
++__device__ __forceinline__ void dq4_windows(P ptr, int t_offset, uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3)
++{
++    int b0 = (t_offset + 257) * bits - 16;      // start of first word
++    int b1 = b0 + 3 * bits;                     // start of last word
++    int b2 = b1 + 16;                           // end of last word
++    int i0 = b0 / 32;                           // uint32 containing first bit of first word
++    int i2 = (b2 - 1) / 32;                     // uint32 containing last bit of last word, may be == i0
++    int s2 = (i2 + 1) * 32 - b2;                // shift value to align last word to 32-bit boundary
++
++    uint32_t a = ptr[(uint32_t) i0 % (uint32_t) (bits * 256 / 32)];
++    uint32_t b = ptr[(uint32_t) i2 % (uint32_t) (bits * 256 / 32)];
++    // patch 0007: two 64-bit shifts (half-rate ops), each window pair cut by v_bfe_u32 (bits + 16 <= 32)
++    const uint32_t p = fshift(b, a, s2);
++    const uint32_t q = fshift(b, a, s2 + bits * 2);
++    w3 = __builtin_amdgcn_ubfe(p, 0, 16);
++    w2 = __builtin_amdgcn_ubfe(p, bits, 16);
++    w1 = __builtin_amdgcn_ubfe(q, 0, 16);
++    w0 = __builtin_amdgcn_ubfe(q, bits, 16);
++}
++
++// patch 0007: two dq4 groups (t_offset, t_offset + 4) decoded as one 8-window block
++template <int bits, int cb, typename P>
++__device__ __forceinline__ void dq4x2(P ptr, int t_offset, FragB& frag0, FragB& frag1)
++{
++    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
++    dq4_windows<bits>(ptr, t_offset, w0, w1, w2, w3);
++    dq4_windows<bits>(ptr, t_offset + 4, w4, w5, w6, w7);
++    decode_3inst_8<cb>(w0, w1, w2, w3, w4, w5, w6, w7, frag0[0], frag0[1], frag1[0], frag1[1]);
++}
++
+ template <int bits, int cb, typename P>
+ __device__ __forceinline__ void dq4(P ptr, int t_offset, FragB& frag)
+ {
+@@ -82,10 +140,13 @@ __device__ __forceinline__ void dq4(P ptr, int t_offset, FragB& frag)
+ 
+     uint32_t a = ptr[(uint32_t) i0 % (uint32_t) (bits * 256 / 32)];
+     uint32_t b = ptr[(uint32_t) i2 % (uint32_t) (bits * 256 / 32)];
+-    uint32_t w3 = fshift(b, a, s2)            & 0xffff;
+-    uint32_t w2 = fshift(b, a, s2 + bits)     & 0xffff;
+-    uint32_t w1 = fshift(b, a, s2 + bits * 2) & 0xffff;
+-    uint32_t w0 = fshift(b, a, s2 + bits * 3) & 0xffff;
++    // patch 0007: two 64-bit shifts, each window pair cut by v_bfe_u32 (bits + 16 <= 32), not four shift + mask
++    const uint32_t p = fshift(b, a, s2);
++    const uint32_t q = fshift(b, a, s2 + bits * 2);
++    uint32_t w3 = __builtin_amdgcn_ubfe(p, 0, 16);
++    uint32_t w2 = __builtin_amdgcn_ubfe(p, bits, 16);
++    uint32_t w1 = __builtin_amdgcn_ubfe(q, 0, 16);
++    uint32_t w0 = __builtin_amdgcn_ubfe(q, bits, 16);
+     half2 d0d1 = decode_3inst_2<cb>(w0, w1);
+     half2 d2d3 = decode_3inst_2<cb>(w2, w3);
+     frag[0] = d0d1;
+@@ -151,14 +212,17 @@ __device__ __forceinline__ void dq8(P ptr, int t_offset, FragB& frag0, FragB& fr
+     }
+     if constexpr (align == 4)
+     {
+-        w7 = fshift(b, a, s2);
+-        w6 = w7 >> bits;
+-        w5 = w6 >> bits;
+-        w4 = w5 >> bits;
+-        w3 = fshift(b, a, s2 + bits * 4);
+-        w2 = w3 >> bits;
+-        w1 = w2 >> bits;
+-        w0 = w1 >> bits;
++        // patch 0007: v_bfe_u32 per window (3 * bits + 16 <= 32), not shift then mask
++        const uint32_t p = fshift(b, a, s2);
++        const uint32_t q = fshift(b, a, s2 + bits * 4);
++        w7 = __builtin_amdgcn_ubfe(p, 0, 16);
++        w6 = __builtin_amdgcn_ubfe(p, bits, 16);
++        w5 = __builtin_amdgcn_ubfe(p, bits * 2, 16);
++        w4 = __builtin_amdgcn_ubfe(p, bits * 3, 16);
++        w3 = __builtin_amdgcn_ubfe(q, 0, 16);
++        w2 = __builtin_amdgcn_ubfe(q, bits, 16);
++        w1 = __builtin_amdgcn_ubfe(q, bits * 2, 16);
++        w0 = __builtin_amdgcn_ubfe(q, bits * 3, 16);
+     }
+     if constexpr (align == 8)
+     {
+@@ -171,14 +235,7 @@ __device__ __forceinline__ void dq8(P ptr, int t_offset, FragB& frag0, FragB& fr
+         w1 = w2 >> bits;
+         w0 = w1 >> bits;
+     }
+-    half2 d0d1 = decode_3inst_2<cb>(w0 & 0xffff, w1 & 0xffff);
+-    half2 d2d3 = decode_3inst_2<cb>(w2 & 0xffff, w3 & 0xffff);
+-    half2 d4d5 = decode_3inst_2<cb>(w4 & 0xffff, w5 & 0xffff);
+-    half2 d6d7 = decode_3inst_2<cb>(w6 & 0xffff, w7 & 0xffff);
+-    frag0[0] = d0d1;
+-    frag0[1] = d2d3;
+-    frag1[0] = d4d5;
+-    frag1[1] = d6d7;
++    decode_3inst_8<cb>(w0, w1, w2, w3, w4, w5, w6, w7, frag0[0], frag0[1], frag1[0], frag1[1]);
+ }
+ 
+ template <int cb, typename P>
+@@ -198,10 +255,7 @@ __device__ __forceinline__ void dq8_aligned_4bits(P ptr, int t_offset, FragB& fr
+     w2 = s & 0xffff;
+     BFE16_IMM(w1, s, 4);
+     BFE16_IMM(w0, s, 8);
+-    frag0[0] = decode_3inst_2<cb>(w0, w1);
+-    frag0[1] = decode_3inst_2<cb>(w2, w3);
+-    frag1[0] = decode_3inst_2<cb>(w4, w5);
+-    frag1[1] = decode_3inst_2<cb>(w6, w7);
++    decode_3inst_8<cb>(w0, w1, w2, w3, w4, w5, w6, w7, frag0[0], frag0[1], frag1[0], frag1[1]);
+ }
+ 
+ template <int cb, typename P>
+@@ -221,10 +275,7 @@ __device__ __forceinline__ void dq8_aligned_2bits(P ptr, int t_offset, FragB& fr
+     BFE16_IMM(w2, b, 10);
+     BFE16_IMM(w1, b, 12);
+     BFE16_IMM(w0, b, 14);
+-    frag0[0] = decode_3inst_2<cb>(w0, w1);
+-    frag0[1] = decode_3inst_2<cb>(w2, w3);
+-    frag1[0] = decode_3inst_2<cb>(w4, w5);
+-    frag1[1] = decode_3inst_2<cb>(w6, w7);
++    decode_3inst_8<cb>(w0, w1, w2, w3, w4, w5, w6, w7, frag0[0], frag0[1], frag1[0], frag1[1]);
+ }
+ 
+ template <int cb, typename P>
+@@ -244,10 +295,7 @@ __device__ __forceinline__ void dq8_aligned_1bit(P ptr, int t_offset, FragB& fra
+     BFE16_IMM(w2, b, 5);
+     BFE16_IMM(w1, b, 6);
+     BFE16_IMM(w0, b, 7);
+-    frag0[0] = decode_3inst_2<cb>(w0, w1);
+-    frag0[1] = decode_3inst_2<cb>(w2, w3);
+-    frag1[0] = decode_3inst_2<cb>(w4, w5);
+-    frag1[1] = decode_3inst_2<cb>(w6, w7);
++    decode_3inst_8<cb>(w0, w1, w2, w3, w4, w5, w6, w7, frag0[0], frag0[1], frag1[0], frag1[1]);
+ }
+ 
+ 
+@@ -266,10 +314,7 @@ __device__ __forceinline__ void dq8_aligned_4bits_bfe64(P ptr, int t_offset, Fra
+     uint32_t w2 = bfe64(b, a, 20, 16);
+     uint32_t w1 = bfe64(b, a, 24, 16);
+     uint32_t w0 = bfe64(b, a, 28, 16);
+-    frag0[0] = decode_3inst_2<cb>(w0, w1);
+-    frag0[1] = decode_3inst_2<cb>(w2, w3);
+-    frag1[0] = decode_3inst_2<cb>(w4, w5);
+-    frag1[1] = decode_3inst_2<cb>(w6, w7);
++    decode_3inst_8<cb>(w0, w1, w2, w3, w4, w5, w6, w7, frag0[0], frag0[1], frag1[0], frag1[1]);
+ }
+ 
+ template <int bits, int cb, typename P>
+@@ -293,13 +338,11 @@ __device__ __forceinline__ void dq_dispatch(P ptr, int idx, FragB& frag0, FragB&
+     }
+     else if constexpr (bits == 5)
+     {
+-        dq4<bits, cb>(ptr, idx, frag0);
+-        dq4<bits, cb>(ptr, idx + 4, frag1);
++        dq4x2<bits, cb>(ptr, idx, frag0, frag1);
+     }
+     else if constexpr (bits == 6)
+     {
+-        dq4<bits, cb>(ptr, idx, frag0);
+-        dq4<bits, cb>(ptr, idx + 4, frag1);
++        dq4x2<bits, cb>(ptr, idx, frag0, frag1);
+     }
+     else if constexpr (bits == 7)
+     {
+@@ -308,7 +351,6 @@ __device__ __forceinline__ void dq_dispatch(P ptr, int idx, FragB& frag0, FragB&
+     }
+     else if constexpr (bits == 8)
+     {
+-        dq4<bits, cb>(ptr, idx, frag0);
+-        dq4<bits, cb>(ptr, idx + 4, frag1);
++        dq4x2<bits, cb>(ptr, idx, frag0, frag1);
+     }
+ }
+\ No newline at end of file
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_kernel_rdna.hip.h b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_kernel_rdna.hip.h
+index 11d4c02..df3360d 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_kernel_rdna.hip.h
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_kernel_rdna.hip.h
+@@ -47,6 +47,64 @@
+ #include "exl3_dq_rdna.hip.h"
+ #include "../../quant/hadamard_inner.cuh"
+ 
++// patch 0007: the fused input rotation with all of a warp's loads issued before any arithmetic. The GEMVs' in-kernel
++// rotation (patches 0005/0006) called had_hf_r_128_inner once per 128-element chunk, and each call waits for its own
++// input and scale loads: 4 serial memory round trips per warp at k = 2048 (the trace of the expert GEMV showed the
++// prologue at ~2/3 of a block's time). Same operations in the same order as had_hf_r_128_inner<true, false>, so the
++// rotated values are bitwise the same.
++__device__ __forceinline__ void exl3_had_r_128_vals(half4 v, const half4 sc, half* __restrict__ out, const int t,
++                                                    const float r_scale)
++{
++    v.x = __hmul2(v.x, sc.x);
++    v.y = __hmul2(v.y, sc.y);
++    float v0 = __half2float(__low2half(v.x));
++    float v1 = __half2float(__high2half(v.x));
++    float v2 = __half2float(__low2half(v.y));
++    float v3 = __half2float(__high2half(v.y));
++    float s0 = v0 + v1;
++    float d0 = v0 - v1;
++    float s1 = v2 + v3;
++    float d1 = v2 - v3;
++    float h0 = s0 + s1;
++    float h1 = d0 + d1;
++    float h2 = s0 - s1;
++    float h3 = d0 - d1;
++    shuffle_had_f4x32(h0, h1, h2, h3, t);
++    v.x = __floats2half2_rn(h0 * r_scale, h1 * r_scale);
++    v.y = __floats2half2_rn(h2 * r_scale, h3 * r_scale);
++    ((half4*) out)[t] = v;
++}
++
++// chunks first, first + stride, ... (< chunks) of `in` (128 halves each), scaled by suh[(c * 128) % period], rotated
++// into `out`; BATCH chunks' loads in flight at once. Called by whole warps (shuffles).
++template <int BATCH = 4>
++__device__ __forceinline__ void exl3_had_in_batched(const half* __restrict__ in, half* __restrict__ out,
++                                                    const half* __restrict__ suh, const int chunks, const int period,
++                                                    const int first, const int stride, const int lane)
++{
++    for (int c0 = first; c0 < chunks; c0 += stride * BATCH)
++    {
++        half4 v[BATCH], sc[BATCH];
++        #pragma unroll
++        for (int b = 0; b < BATCH; ++b)
++        {
++            const int c = c0 + b * stride;
++            if (c < chunks)
++            {
++                v[b] = ((const half4*) (in + c * 128))[lane];
++                sc[b] = ((const half4*) (suh + (c * 128) % period))[lane];
++            }
++        }
++        #pragma unroll
++        for (int b = 0; b < BATCH; ++b)
++        {
++            const int c = c0 + b * stride;
++            if (c < chunks)
++                exl3_had_r_128_vals(v[b], sc[b], out + c * 128, lane, 0.088388347648f);
++        }
++    }
++}
++
+ // -----------------------------------------------------------------------------
+ // LDS geometry -- ONE definition, used by the kernel and by the host launch
+ // -----------------------------------------------------------------------------
+@@ -274,7 +332,7 @@ __device__ __forceinline__ float exl3_gemv_dot_tile_direct
+     const int n_tiles,                 // size_n / 16 for THIS matrix
+     const int tile_n,                  // this warp's N-tile
+     const int lane,
+-    const int kb_begin,                // k16-tile range for THIS warp
++    int kb_begin,                      // k16-tile range for THIS warp
+     const int kb_end
+ )
+ {
+@@ -301,6 +359,84 @@ __device__ __forceinline__ float exl3_gemv_dot_tile_direct
+     const uint32_t a_lane89 = (((uint32_t) r0 >> 1) + 4u) * 4u;   // bytes, (A[r0+8], A[r0+9])
+     const uint32_t tile_bytes = (uint32_t) tile_elements * 2u;
+ 
++#if EXL3_GEMV_PREFETCH
++    // patch 0007: software pipelining. The trellis words of the next group of U tiles are loaded into registers while
++    // this group is decoded, so a warp's DRAM round trips overlap its decode work instead of alternating with it
++    // (before: each unrolled iteration issued its loads and waited on them at once; expert GEMVs ran at ~200 GB/s).
++    // dq_dispatch runs unchanged on two pointer adapters: Exl3WordRec only loads and records (the decode it feeds is
++    // dead code and is removed), Exl3WordSeq replays the recorded words in the same order. Two buffers ping-pong.
++    // Same fdot2 chain in the same order, so bitwise the same.
++    {
++        constexpr int U = 4;
++        constexpr int MAXW = 8;                      // words one dq_dispatch call loads per lane (<= 8 for any bits)
++        constexpr int NA = A_LDS ? 0 : 2;            // A words per tile when A is in global memory (prefetched too)
++        constexpr int SLOT = MAXW + NA;
++        const int groups = (kb_end - kb_begin) / U;
++        uint32_t wa[U * SLOT], wb[U * SLOT];
++
++        auto load_group = [&](int k0, uint32_t* dst)
++        {
++            #pragma unroll
++            for (int u = 0; u < U; u++)
++            {
++                const uint32_t k_tile = (uint32_t) (k0 + u);
++                Exl3BufWords b { bw.rsrc, (k_tile * (uint32_t) n_tiles + (uint32_t) tile_n) * tile_bytes };
++                int c = 0;
++                FragB f0, f1;
++                dq_dispatch<bits, cb>(Exl3WordRec { b, dst + u * SLOT, &c }, lane << 3, f0, f1);
++                if constexpr (!A_LDS)
++                {
++                    dst[u * SLOT + MAXW + 0] = __builtin_amdgcn_raw_buffer_load_b32(a_rsrc, a_lane01, k_tile * 32u, 0);
++                    dst[u * SLOT + MAXW + 1] = __builtin_amdgcn_raw_buffer_load_b32(a_rsrc, a_lane89, k_tile * 32u, 0);
++                }
++            }
++        };
++
++        auto compute_group = [&](int k0, const uint32_t* src)
++        {
++            #pragma unroll
++            for (int u = 0; u < U; u++)
++            {
++                const int k_tile = k0 + u;
++                int c = 0;
++                FragB frag0, frag1;
++                dq_dispatch<bits, cb>(Exl3WordSeq { src + u * SLOT, &c }, lane << 3, frag0, frag1);
++                half2 a01, a89;
++                if constexpr (A_LDS)
++                {
++                    const half2* a2 = reinterpret_cast<const half2*>(A) + k_tile * 8 + (r0 >> 1);
++                    a01 = a2[0];
++                    a89 = a2[4];
++                }
++                else
++                {
++                    half2_uint32 a01u(src[u * SLOT + MAXW + 0]);
++                    half2_uint32 a89u(src[u * SLOT + MAXW + 1]);
++                    a01 = a01u.as_half2;
++                    a89 = a89u.as_half2;
++                }
++                accA = __builtin_amdgcn_fdot2(a01, frag0[0], accA, false);
++                accA = __builtin_amdgcn_fdot2(a89, frag0[1], accA, false);
++                accB = __builtin_amdgcn_fdot2(a01, frag1[0], accB, false);
++                accB = __builtin_amdgcn_fdot2(a89, frag1[1], accB, false);
++            }
++        };
++
++        if (groups > 0) load_group(kb_begin, wa);
++        int g = 0;
++        for (; g + 2 <= groups; g += 2)
++        {
++            const int k0 = kb_begin + g * U;
++            load_group(k0 + U, wb);
++            compute_group(k0, wa);
++            if (g + 2 < groups) load_group(k0 + 2 * U, wa);
++            compute_group(k0 + U, wb);
++        }
++        if (g < groups) compute_group(kb_begin + g * U, wa);
++        kb_begin += groups * U;                      // the remainder (< U tiles) runs below
++    }
++#endif
++
+     #pragma unroll 4
+     for (int k_tile = kb_begin; k_tile < kb_end; k_tile++)
+     {
+@@ -724,8 +860,7 @@ void exl3_gemv_dot_had_kernel_splitk
+     if constexpr (HAD_IN)
+     {
+         half* sh_a = (half*) (sh_red + WARPS_PER_BLOCK * 16);     // 16-byte aligned: smem_bytes_splitk % 16 == 0
+-        for (int g = warp_id; g < size_k / 128; g += WARPS_PER_BLOCK)
+-            had_hf_r_128_inner<true, false>(A + g * 128, sh_a + g * 128, suh + g * 128, 0.088388347648f);
++        exl3_had_in_batched(A, sh_a, suh, size_k / 128, size_k, warp_id, WARPS_PER_BLOCK, threadIdx.x & 31);
+         __syncthreads();
+         A_dot = sh_a;
+     }
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_mr_rdna.hip b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_mr_rdna.hip
+index ea69c54..47bf2d6 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_mr_rdna.hip
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_mr_rdna.hip
+@@ -472,16 +472,8 @@ void exl3_gemv_mr_fused_kernel
+     const uint16_t* B = g.B[grp];
+     half* C = g.C[grp];
+ 
+-    // 1. input rotation, as exl3_gemv_mr_had_in_kernel (the helper indexes its scale by blockIdx.y)
+-    {
+-        const half* suh = g.suh[grp] - (int64_t) blockIdx.y * 128;
+-        const int chunks = m * size_k / 128;
+-        for (int c = warp_id; c < chunks; c += WARPS)
+-        {
+-            const int off = c * 128;
+-            had_hf_r_128_inner<true, false>(A_in + off, sh_a + off, suh + off % size_k, 0.088388347648f);
+-        }
+-    }
++    // 1. input rotation, as exl3_gemv_mr_had_in_kernel (batched loads, patch 0007)
++    exl3_had_in_batched(A_in, sh_a, g.suh[grp], m * size_k / 128, size_k, warp_id, WARPS, lane);
+     __syncthreads();
+ 
+     // 2. dot: the split-K form (one tile per block, warps share k) or the whole-k form (one tile per warp)
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip b/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip
+index 99b1e28..08e3be0 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip
+@@ -408,10 +408,7 @@ void exl3_mgemv_dot_kernel_splitk
+         const half* suh = (const half*) suh_list[mat_index];
+         const half* A_raw = bszm_in == 1 ? A_had : A_had + (int64_t) j * size_k;
+         half* sh_a = (half*) (sh_red + WARPS_PER_BLOCK * 16);
+-        // the helpers read scale[blockIdx.y * 128 + ...] (written for 1-D grids); this grid's y is the slot
+-        const int64_t y_off = (int64_t) blockIdx.y * 128;
+-        for (int g = warp_id; g < size_k / 128; g += WARPS_PER_BLOCK)
+-            had_hf_r_128_inner<true, false>(A_raw + g * 128, sh_a + g * 128, suh + g * 128 - y_off, 0.088388347648f);
++        exl3_had_in_batched(A_raw, sh_a, suh, size_k / 128, size_k, warp_id, WARPS_PER_BLOCK, lane);
+         __syncthreads();
+         A_j = sh_a;
+     }
+diff --git a/exllamav3/exllamav3_ext/rocm/rdna_wmma.hip.h b/exllamav3/exllamav3_ext/rocm/rdna_wmma.hip.h
+index 81d20bd..a82f3aa 100644
+--- a/exllamav3/exllamav3_ext/rocm/rdna_wmma.hip.h
++++ b/exllamav3/exllamav3_ext/rocm/rdna_wmma.hip.h
+@@ -702,7 +702,7 @@ __device__ __forceinline__ void store_matrix_c_i32_checked(
+ #define FSHF_IMM(dst, lo, hi, imm) (dst) = __funnelshift_r((lo), (hi), (imm))
+ 
+ // PTX `bfe.u32 d, src, imm, 16`
+-#define BFE16_IMM(dst, src, imm) (dst) = (((uint32_t)(src)) >> (imm)) & 0xffff
++#define BFE16_IMM(dst, src, imm) (dst) = __builtin_amdgcn_ubfe((uint32_t)(src), (imm), 16)  // one v_bfe_u32 (patch 0007)
+ 
+ // PTX `bfe.u64 d, value, offset, length`. All in-tree call sites use
+ // length == 16 and offset < 32; the guards keep the general contract, since PTX
