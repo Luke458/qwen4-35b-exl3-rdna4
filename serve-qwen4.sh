@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Serve Qwen4-35B-A3B (EXL3, Mia-AiLab 16 GB quant) with vLLM main and the exl3rocm plugin on a 16 GB gfx1201 card.
+# Serve Qwen4-35B-A3B (EXL3, Mia-AiLab 16 GB quant rev 550992c5 + Qwen's 2026-12-07 MTP head, see README step 2)
+# with vLLM main and the exl3rocm plugin on a 16 GB gfx1201 card.
 #
 #   ./serve-qwen4.sh              = 256k-host: 256k context, text, attention K/V in 2 GiB of pinned host RAM
 #                                   (vLLM HiSparse), prefix caching (fast follow-up turns)            [default]
@@ -56,6 +57,8 @@ HERE=$(dirname "$(realpath "$0")")
 #   vision-256k-host 14,711 MiB  images, then a 250k-token prompt + 2 cached follow-ups (hs_vstream_256k.log)
 #   mtp1-64k    14,815 MiB  62k-token prompt          (oc_mtp1_64k.log)
 #   mtp1-128k-host 15,054 MiB  125k-token prompt + 2 cached follow-ups (hs_meas_mtp128_pc.log)
+#   (both measured with the checkpoint's original MTP head; the updated head of 2026-12-08 is ~50 MiB larger,
+#   added to the table below; short-prompt server runs with it: 14,650 and 14,801 MiB)
 #   2x64k-host  14,960 MiB  two 60k-token prompts at once, then follow-ups (hs_meas_2x64k.log)
 #   vision-32k  14,810 MiB  server, with an image     (srv_oc_vis32k_hc.log)
 #   vision-64k  14,540 MiB  62k-token prompt, CPU tower loaded (vis_prefill_64k.log; with 1 MP images 14,500, vis_cpu_64k.log)
@@ -68,8 +71,8 @@ PROFILES=(
   "128k       | 131072 |  943718400 | 14921 | octave_k3v4 | 0    | text"
   "160k       | 163840 | 1205862400 | 14928 | octave_k3v4 | down | text"
   "256k-host  | 262144 |  566231040 | 14590 | octave_k3v4 | down | host2"
-  "mtp1-64k   |  65536 |  629145600 | 14815 | octave_k3v4 | down | mtp1"
-  "mtp1-128k-host | 131072 | 461373440 | 15054 | octave_k3v4 | down | mtp1host2"
+  "mtp1-64k   |  65536 |  629145600 | 14865 | octave_k3v4 | down | mtp1"
+  "mtp1-128k-host | 131072 | 461373440 | 15104 | octave_k3v4 | down | mtp1host2"
   "2x64k-host | 65536 | 524288000 | 14960 | octave_k3v4 | down | duohost2"
   "vision-32k |  32768 |  314572800 | 14810 | octave_k3v4 | down | vision"
   "vision-64k |  65536 |  503316480 | 14540 | octave_k3v4 | 0    | visioncpu"
@@ -177,6 +180,9 @@ export VENV
 if ! grep -q '"Qwen4MoeForConditionalGeneration"' "$MODEL_DIR/config.json"; then
   echo "warning: $MODEL_DIR is not a Qwen4MoeForConditionalGeneration checkpoint; these profiles are sized for" \
     "Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB" >&2
+fi
+if [[ $MODE == mtp1* ]] && [ ! -f "$MODEL_DIR/MTP_HEAD.txt" ]; then
+  echo "note: $MODEL_DIR carries the checkpoint's original MTP head; Qwen's updated head (README step 2) accepts more drafts" >&2
 fi
 [ -x "$VENV/bin/vllm" ] || { echo "vLLM not found in $VENV; build it with vllm_plugin/tools/build_vllm_main.sh (or set VENV)" >&2; exit 1; }
 ls "$EXL3_EXT_DIR"/exllamav3_ext*.so >/dev/null 2>&1 || {

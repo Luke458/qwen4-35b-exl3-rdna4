@@ -13,7 +13,9 @@ It reuses the kernels of the pinned ROCm fork (`vendor/rocm_exl3`, plus `patches
 structure is adapted from [0xSero/exl3xpu](https://github.com/0xSero/exl3xpu) (MIT).
 
 Status: experimental. Tested with two checkpoints on one GPU: Mia-AiLab's Qwen4-35B-A3B EXL3 16 GB on vLLM main
-(text, reasoning and tool-call parsing; see [`docs/QWEN4.md`](../docs/QWEN4.md)) and GestaltLabs' Qwen3.8-27B EXL3
+(text, reasoning and tool-call parsing; served with Qwen's updated MTP head spliced in, see
+[`docs/QWEN4.md`](../docs/QWEN4.md#checkpoint-upgrade-2026-12-08); the EXL3 codebook is read per module, so a
+`mul1` head loads into the `mcg` model) and GestaltLabs' Qwen3.8-27B EXL3
 11.5 GB on vLLM main and 0.28 (text, single images, reasoning and tool-call parsing; 0.28 measurements in
 [`docs/VLLM_PORT_ASSESSMENT.md`](../docs/VLLM_PORT_ASSESSMENT.md) and [`docs/DECODE_TRACE.md`](../docs/DECODE_TRACE.md)).
 
@@ -41,6 +43,7 @@ Status: experimental. Tested with two checkpoints on one GPU: Mia-AiLab's Qwen4-
 | `native/` | build inputs: tested package lock, constraints / overrides, build requirements, CMake stubs for hipFile and hipSPARSELt |
 | `tools/build_ext_native.sh` | build the kernel extension natively against a venv's torch (C++20 for torch 2.14) |
 | `tools/build_ext_in_image.sh` | legacy: build the kernel extension against the 0.28 image's torch |
+| `tools/splice_mtp_head.py` | replace a checkpoint's MTP head (`mtp.*` tensors) with another file's, e.g. Qwen's updated head from turboderp's EXL3 repo |
 | `tools/run_base_server.sh` | launcher for unquantized models (engine baselines) |
 | `tools/bench_client.py` | single-stream decode benchmark (OpenAI API) |
 | `tools/check_octave_exact.py` | GPU check: the exact-ring kernel and ring store against vLLM's stock Octave sparse kernel |

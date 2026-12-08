@@ -119,6 +119,7 @@ class Exl3Config(QuantizationConfig):
         self.host_embedding = False
         self.embed_shape = None
         self.num_hidden_layers = None
+        self.codebooks: dict[str, str] = {}  # module -> "mcg" / "mul1", from the tensor each group stores
 
     def __repr__(self):
         return f"Exl3Config(codebook={self.codebook}, modules={len(self.modules)})"
@@ -145,6 +146,10 @@ class Exl3Config(QuantizationConfig):
         if not os.path.isdir(model_name):
             raise NotImplementedError("exl3rocm: pass a local checkpoint directory")
         self.modules, dtypes, shapes = _read_checkpoint_layout(model_name)
+        # Codebook per module: a checkpoint can mix them (an MTP head quantized by another tool, e.g. a mul1
+        # head spliced into an mcg model). Modules with neither tensor use the config's codebook.
+        self.codebooks = {_norm_key(n.rsplit(".", 1)[0]): n.rsplit(".", 1)[1] for n in dtypes
+                          if n.endswith((".mcg", ".mul1"))}
         emb = [n for n, dt in dtypes.items() if n.endswith("embed_tokens.weight") and dt == "F8_E4M3"
                and "visual" not in n.split(".")]
         self.fp8_embedding = len(emb) == 1 and os.environ.get("EXL3_FP8_EMBEDDING", "1") != "0"
@@ -204,6 +209,17 @@ class Exl3Config(QuantizationConfig):
         assert all(f is not None for f in found), f"exl3rocm: partially quantized fused module {prefix}"
         return [(m, *f) for m, f in zip(members, found)]
 
+    def codebook_of(self, keys) -> str:
+        """The codebook ("mcg", "mul1", or the config's) of these checkpoint modules; must be one."""
+        cbs = {self.codebooks.get(k, self.codebook) for k in keys}
+        assert len(cbs) == 1, f"exl3rocm: modules {sorted(keys)} mix codebooks {sorted(cbs)}"
+        return cbs.pop()
+
+    def _experts_codebook(self, prefix: str, num_experts: int) -> str:
+        key = self._key(prefix)
+        return self.codebook_of([f"{key}.{e}.{p}" for e in range(num_experts)
+                                 for p in ("gate_proj", "up_proj", "down_proj")])
+
     def _experts_K(self, prefix: str, num_experts: int):
         """(K_gate, K_up, K_down) of the routed experts at `prefix` (checkpoint experts.E.{gate,up,down}_proj),
         or None when they are not EXL3. Exl3Experts runs one K per projection, so it must be uniform."""
@@ -242,7 +258,8 @@ class Exl3Config(QuantizationConfig):
         from vllm.model_executor.layers.fused_moe import RoutedExperts
         if isinstance(layer, RoutedExperts):
             K = self._experts_K(prefix, layer.moe_config.num_logical_experts)
-            return None if K is None else Exl3MoEMethod(self, layer.moe_config, K)
+            return None if K is None else Exl3MoEMethod(
+                self, layer.moe_config, K, self._experts_codebook(prefix, layer.moe_config.num_logical_experts))
         if isinstance(layer, LinearBase) and prefix.endswith("hyper_connection.input_mix_weight_down_block_inject"):
             # only reached when qwen4.install_hc_exl3 handed this module the config (EXL3_HC_EXL3)
             groups = self._groups_for(prefix[: -len("_block_inject")])
@@ -379,6 +396,7 @@ class Exl3LinearMethod(LinearMethodBase):
     def __init__(self, config: Exl3Config, groups):
         self.config = config
         self.groups = groups  # [(member_key, K, k, n)]
+        self.codebook = config.codebook_of([g[0] for g in groups])
         # pruned draft head only when a speculative (MTP) config is active
         self._drafting = False
         try:
@@ -429,8 +447,8 @@ class Exl3LinearMethod(LinearMethodBase):
         reg("svh", self._loader(layer, "svh"))
         # only the codebook scalar the checkpoint actually stores (vLLM rejects
         # registered parameters that are never loaded)
-        if self.config.codebook in ("mul1", "mcg"):
-            reg(self.config.codebook, self._loader(layer, self.config.codebook))
+        if self.codebook in ("mul1", "mcg"):
+            reg(self.codebook, self._loader(layer, self.codebook))
 
     @staticmethod
     def _group_of(layer, shard_id) -> int:
@@ -574,10 +592,11 @@ def _make_moe_method_cls():
         tensor experts.E.<proj>.<kind> into row E of the stacked tensor. Returns the routed sum only:
         the runner adds the shared expert."""
 
-        def __init__(self, config: Exl3Config, moe, K):
+        def __init__(self, config: Exl3Config, moe, K, codebook=None):
             super().__init__(moe)
             self.config = config
             self.K = K  # (gate, up, down)
+            self.codebook = codebook or config.codebook
 
         def create_weights(self, layer, num_experts, hidden_size, intermediate_size_per_partition,
                            params_dtype, **extra_weight_attrs):
@@ -586,7 +605,7 @@ def _make_moe_method_cls():
             if layer.moe_config.moe_parallel_config.tp_size != 1 or layer.moe_config.moe_parallel_config.use_ep:
                 raise NotImplementedError("exl3rocm: tensor / expert parallel MoE is not supported")
             sched = get_current_vllm_config().scheduler_config
-            cb = self.config.codebook
+            cb = self.codebook
             experts = Exl3Experts.empty(
                 num_experts, hidden_size, intermediate_size_per_partition, self.K,
                 layer.moe_config.experts_per_token, device=torch.empty(0).device,
@@ -642,11 +661,11 @@ def _make_moe_method_cls():
 _MOE_METHOD_CLS = None
 
 
-def Exl3MoEMethod(config, moe, K):
+def Exl3MoEMethod(config, moe, K, codebook=None):
     global _MOE_METHOD_CLS
     if _MOE_METHOD_CLS is None:
         _MOE_METHOD_CLS = _make_moe_method_cls()
-    return _MOE_METHOD_CLS(config, moe, K)
+    return _MOE_METHOD_CLS(config, moe, K, codebook)
 
 
 def _install_shared_experts_same_stream():

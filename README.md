@@ -10,6 +10,8 @@ tool calls and images, and **the model's full 256k-token context on a 16 GB card
 - **Fast follow-up turns:** prefix caching. After a 250k-token conversation, the next turn starts in ~1.4 s.
 - **Decode:** 90-99 tok/s for one stream, after fusing the decode path's small kernels (MTP speculative decoding
   no longer adds speed on top).
+- **Checkpoint:** Mia-AiLab's upgraded quant of 2026-12-06 (KL to BF16 -20% by its card; our held-out perplexity
+  -1.1%) with Qwen's updated MTP head of 2026-12-07 spliced in ([details](docs/QWEN4.md#checkpoint-upgrade-2026-12-08)).
 - **Vision:** images up to 1 MP at the full 256k context, with the vision tower on the GPU and its weights
   streamed from host RAM (~1 s per new image, ~10 MiB of VRAM between images).
 - **Two requests at once** in the `2x64k-host` profile.
@@ -52,10 +54,16 @@ cd qwen4-35b-exl3-rdna4
 #    (~25 min plus downloads; re-running skips finished steps; --check shows what it would do)
 vllm_plugin/tools/build_vllm_main.sh
 
-# 2. download the tested checkpoint (56 GB). On btrfs, first create the directory with compression off:
-#    mkdir -p ~/models/qwen4-35b-a3b-exl3-16gb && chattr +m ~/models/qwen4-35b-a3b-exl3-16gb
+# 2. download the tested checkpoint (56 GB) and Qwen's updated MTP head (0.35 GB), then splice the head in.
+#    On btrfs, first create the download directory with compression off:
+#    mkdir -p ~/models/qwen4-35b-a3b-exl3-16gb-mia && chattr +m ~/models/qwen4-35b-a3b-exl3-16gb-mia
 uvx --from huggingface_hub hf download Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB \
-  --revision 7bcdef51fda6862f8fbf13c7f3f2928d0b5c5ad5 --local-dir ~/models/qwen4-35b-a3b-exl3-16gb
+  --revision 550992c508ef102309bb4e80b0c2bc3053c1a780 --local-dir ~/models/qwen4-35b-a3b-exl3-16gb-mia
+uvx --from huggingface_hub hf download turboderp/Qwen4-35B-A3B-exl3 mtp3.safetensors \
+  --revision 09730264559e1fefd927d2b69dc8470a619619c7 --local-dir ~/models/qwen4-mtp-head
+python3 vllm_plugin/tools/splice_mtp_head.py ~/models/qwen4-35b-a3b-exl3-16gb-mia \
+  ~/models/qwen4-mtp-head/mtp3.safetensors ~/models/qwen4-35b-a3b-exl3-16gb
+#    then delete the two download directories (on btrfs the splice shares their data, so this costs no space)
 
 # 3. serve (default: 256k context, text, K/V in host RAM, prefix caching; --list shows the other profiles)
 ./serve-qwen4.sh

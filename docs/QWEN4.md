@@ -1,6 +1,8 @@
 # Qwen4-35B-A3B EXL3 on vLLM main (gfx1201): technical notes
 
 How [Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB) (revision
+`550992c508ef102309bb4e80b0c2bc3053c1a780`, with Qwen's updated MTP head spliced in: see
+[Checkpoint upgrade](#checkpoint-upgrade-2026-12-08); measurements before 2026-12-08 used revision
 `7bcdef51fda6862f8fbf13c7f3f2928d0b5c5ad5`), an EXL3 quant of [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B),
 runs in vLLM main (commit `7f302bd2a97bb2d2ad904207a5729c855963070f`) on an RX 9070 XT (gfx1201, 16 GB) through the
 `exl3rocm` plugin. All numbers were measured on 2026-12-06/07 on one card that also drives a desktop (550-790 MiB
@@ -685,6 +687,68 @@ that the outputs went to NaN.
 What is left (1,242 kernels, 9.55 ms of kernel time in a ~10 ms step): the 149 small fp16 GEMMs (HC down
 projections and routers, `wvSplitK`, ~1 ms), the HC combine-norm (79), and the GDN layers' recurrent and conv
 kernels. The weight GEMVs now take 5.7 of the 9.55 ms.
+
+## Checkpoint upgrade (2026-12-08)
+
+Two upstream changes landed after our download, and the served checkpoint now combines both.
+
+**Mia-AiLab's requantization** (revision `550992c508`, 2026-12-06 19:56 UTC). The routed experts were 2/2/4 bits
+(gate/up/down) in all 40 layers. Now 20 layers (mostly early) are 2/2/3 and 20 (mostly late) are 3/3/3: the same
+2.667 bpw and the same bytes (52.09 GiB of tensors), and every other tensor keeps its layout. Shards 1-9 are
+unchanged, so an update needs only shards 10-13. The model card reports KL to BF16 0.04855 -> 0.03877 and top-1
+agreement 93.38% -> 94.26%. Our own check could not use our KL harness, whose reference is our own quant with exact
+K/V (a BF16 35B model does not fit in 16 GB). Instead, `offline_qwen4.py --ppl` scores held-out text: this repo's
+docs and plugin code, never model-generated text, 43,890 tokens in 23 chunks of up to 2,048. Perplexity fell
+4.799 -> 4.746 (mean NLL -0.0110, bootstrap 95% CI -0.018..-0.004, 17/23 chunks better). Two runs of the old quant
+differ by 0.0012, so the change is ~9x the run-to-run noise. Decode speed is unchanged (98.6-99 tok/s, plain 64k,
+fast mode; see below).
+
+**Qwen's updated MTP head** (Qwen/Qwen4-35B-A3B commit `e45bb9529f`, 2026-12-07: "Update MTP weights", main weights
+unchanged). Mia-AiLab's upgrade predates it and carries the old head. turboderp's EXL3 repo re-uploaded its
+branches the same day with the new head as a separate file (`mtp3.safetensors`: 3-bit experts, 7-bit attention,
+`mul1` codebook, 348 MiB). [`vllm_plugin/tools/splice_mtp_head.py`](../vllm_plugin/tools/splice_mtp_head.py) builds
+the served directory: it rewrites the two shards that held MTP tensors without them (all other tensors
+byte-identical, checked), adds the head file and repoints the index. The plugin now takes the EXL3 codebook per
+module (`Exl3Config.codebooks`), since the head is `mul1` and the model `mcg`.
+
+To compare heads without the quantizer as a confounder, turboderp's pre-update head (inside its 2026-12-04
+upload, fetched with HTTP range requests) went into the same model. `offline_qwen4.py --bench-mtp 512` (6 varied
+prompts, greedy) gives:
+
+| head | drafts | accepted at position 1 / 2 / 3 | tokens per step |
+|---|---:|---|---:|
+| old (turboderp) | 1 | 77% | 1.77 |
+| new | 1 | 76% | 1.76 |
+| old | 2 | 79%, 54% of those | 2.21 |
+| new | 2 | 78%, 70% | 2.32 |
+| old | 3 | 79%, 51%, 29% | 2.32 |
+| new | 3 | 77%, 69%, 67% | 2.65 |
+
+The new head is no better at the first draft; it was trained to chain ("multi-steps"), so the later drafts are.
+Speed on the served checkpoint (same bench, fast mode, two interleaved rounds):
+
+| setup | decode | tokens per step |
+|---|---:|---:|
+| plain | 98.7 tok/s | 1 |
+| MTP, 1 draft | 99.5 tok/s | 1.78 |
+| MTP, 2 drafts | 95.3 tok/s | 2.28 |
+| MTP, 3 drafts | 85.2 tok/s | 2.57 |
+
+Each extra draft costs ~0.6 of a plain step, mostly the verify step running the rowwise GEMV path per row.
+All profiles were re-checked on the served checkpoint through `serve-qwen4.sh` (2026-12-08, short prompts: chat,
+tool call, decode bench, an image for vision-256k-host): 256k-host 90.6 tok/s, 64k 100.0, mtp1-64k 97.3
+(acceptance 1.67-1.74), mtp1-128k-host 92.9, 2x64k-host 88.8 combined. The new head is ~50 MiB larger (EXL3 fc
+projections, dense hyper-connection mixes, more bits); the MTP profiles' peaks in the launcher add that to the
+long-prompt measurements made with the old head. Code
+and maths prompts reach 108-114 tok/s with 2 drafts, prose falls to ~82. The MTP profiles keep 1 draft.
+
+**Two speed modes.** Identical decode runs come out at either ~99 or ~81-86 tok/s; within a slow run the speed
+also varies by prompt. Per-kernel GPU time is the same in both (9.56 ms per token, torch profiler), and GPU clocks
+are at their top levels (sclk ~3,320 MHz, mclk 1,258 MHz, sampled at 10 Hz), so the ~2 ms gap is outside the
+kernels. Ruled out: SMT placement (`taskset -c 0-5`) and the watchdog's `rocm-smi` polling (now replaced by the
+sysfs counter anyway). Slow runs cluster in time windows (most runs between 11:03 and 11:31 and between 11:43 and
+12:00 were slow) while the GPU is idle between our jobs, which points at other load on the machine. Speed comparisons
+here come from interleaved runs within one mode.
 
 ## Open issues
 
