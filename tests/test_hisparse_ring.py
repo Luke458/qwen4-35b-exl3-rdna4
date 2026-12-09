@@ -143,3 +143,89 @@ def test_admit_after_prefix_hit_keeps_only_matching_sinks():
     ring.admit(1, [7, 12])
     assert _lookup(ring, 1, 3, 0) is None
     ring.admit(5, toks)  # out-of-range rows are ignored
+
+
+def test_hisparse_elides_unused_octave_shadow_tables(monkeypatch):
+    from types import SimpleNamespace as NS
+    from exl3rocm import octave
+
+    cfg_hs = NS(
+        attention_config=NS(hisparse_config=object()),
+        scheduler_config=NS(max_num_seqs=1),
+        model_config=NS(dtype=torch.float16),
+    )
+    cfg_no = NS(attention_config=NS(hisparse_config=None))
+    monkeypatch.delenv("EXL3_HISPARSE_DROP_WTAB", raising=False)
+    monkeypatch.delenv("EXL3_HISPARSE_EXACT", raising=False)
+    monkeypatch.delenv("EXL3_HISPARSE_QSA", raising=False)
+    assert octave._hisparse_drop_wtab(cfg_hs) is True
+    assert octave._hisparse_drop_wtab(cfg_no) is False
+    monkeypatch.setenv("EXL3_HISPARSE_DROP_WTAB", "0")
+    assert octave._hisparse_drop_wtab(cfg_hs) is False
+    monkeypatch.delenv("EXL3_HISPARSE_DROP_WTAB", raising=False)
+    monkeypatch.setenv("EXL3_HISPARSE_EXACT", "0")
+    assert octave._hisparse_drop_wtab(cfg_hs) is False
+
+    # restore_shadow_tables allocates full tables on CPU impl when elided
+    impl = NS(
+        octave_fmt=object(), num_kv_heads=2, head_size=8,
+        _wtab=torch.zeros((0, 2, 16), dtype=torch.float16),
+        _wtags=torch.full((0,), -1, dtype=torch.int32),
+        _wlocks=torch.zeros((0,), dtype=torch.int32),
+        _stab=torch.zeros((0, 2, 16), dtype=torch.float16),
+        _stags=torch.full((0,), -1, dtype=torch.int32),
+        _slocks=torch.zeros((0,), dtype=torch.int32),
+    )
+    octave.restore_shadow_tables(impl, cfg_hs)
+    assert impl._wtab.shape == (2048, 2, 16)
+    assert impl._stab.shape == (256, 2, 16)
+
+
+def test_slim_ring_seed_prefill_and_chunked_write_match_full_ring():
+    """A 128-entry persistent ring + shared 2048-entry prefill ring matches a full 2048-entry ring
+    across multi-chunk prefill, two requests, prefix-hit admission, and subsequent decode."""
+    full = hq._ExactRing(2, 1024, KVH, D, torch.float32, "cpu")
+    slim = hq._ExactRing(2, 64, KVH, D, torch.float32, "cpu")
+    shared = hq._ExactRing(2, 1024, KVH, D, torch.float32, "cpu")
+    assert slim.recent == 128 and shared.recent == 2048
+
+    def step_both(positions, rows):
+        pos_t = torch.as_tensor(positions, dtype=torch.int32)
+        row_t = torch.as_tensor(rows, dtype=torch.int32)
+        k = torch.empty(len(positions), KVH, D)
+        v = torch.empty_like(k)
+        for r in row_t.unique().tolist():
+            m = row_t == r
+            k[m], v[m] = _kv(pos_t[m], max(r, 0))
+        full.write(k, v, pos_t, row_t)
+        if len(positions) > slim.recent - 63:
+            slim.seed_prefill(shared)
+            shared.write(k, v, pos_t, row_t)
+            slim.write_chunked(k, v, pos_t, row_t)
+            return shared
+        slim.write(k, v, pos_t, row_t)
+        return slim
+
+    # 3 prefill chunks of 512 tokens for row 0, interleaved with chunks for row 1
+    for start in (0, 512, 1024):
+        pos = list(range(start, start + 512))
+        active = step_both(pos, [0] * 512)
+        for q in (start, start + 1, start + 63, start + 256, start + 511):
+            for lp in list(range(min(4, q + 1))) + list(range(max(0, q - 63), q + 1)):
+                g_full = _lookup(full, 0, q, lp)
+                g_slim = _lookup(active, 0, q, lp)
+                assert g_full is not None and g_slim is not None and torch.equal(g_full, g_slim)
+        # Pollute shared prefill ring with another layer/row
+        active1 = step_both(pos, [1] * 512)
+        for q in (start, start + 511):
+            _check_row(active1, 1, q)
+
+    # Decode steps on row 0 and row 1 directly on slim ring
+    for p in range(1536, 1610):
+        active = step_both([p, p], [0, 1])
+        assert active is slim
+        for r in (0, 1):
+            for lp in list(range(4)) + list(range(p - 63, p + 1)):
+                g_full = _lookup(full, r, p, lp)
+                g_slim = _lookup(slim, r, p, lp)
+                assert g_full is not None and g_slim is not None and torch.equal(g_full, g_slim)

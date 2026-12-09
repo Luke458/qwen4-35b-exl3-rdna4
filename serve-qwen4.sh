@@ -2,14 +2,14 @@
 # Serve Qwen4-35B-A3B (EXL3, Mia-AiLab 16 GB quant rev 550992c5 + Qwen's 2026-12-07 MTP head, see README step 2)
 # with vLLM main and the exl3rocm plugin on a 16 GB gfx1201 card.
 #
-#   ./serve-qwen4.sh                  = vision-mtp2-128k-host: 127k context, images, MTP-2 (~167 tok/s served),
-#                                       attention K/V in 2 GiB of pinned host RAM (vLLM HiSparse), prefix caching
-#                                       (fast follow-up turns), vision tower streamed from host RAM     [default]
-#   ./serve-qwen4.sh vision-mtp2-256k-host   the same at 253k context (desktop VRAM <= ~1,050 MiB)
+#   ./serve-qwen4.sh                  = vision-mtp2-256k-host: 256k context, images, MTP-2 (~181 tok/s served),
+#                                       attention K/V in 2 GiB of pinned host RAM (vLLM HiSparse + FP8 indexer),
+#                                       prefix caching (fast follow-up turns), streamed GPU vision tower [default]
+#   ./serve-qwen4.sh vision-mtp2-128k-host   the same at 128k context (~114 MiB lower fdinfo peak)
 #   ./serve-qwen4.sh 256k-host        256k context, text, no MTP, K/V in host RAM (~106 tok/s served, more headroom)
 #   ./serve-qwen4.sh mtp3-64k         64k context, MTP-3 (~209 tok/s overall, 255 code / 269 math)    [fastest all-round]
 #   ./serve-qwen4.sh mtp2-64k         64k context, MTP-2 (~208 tok/s overall, lowest step latency 11.2 ms)
-#   ./serve-qwen4.sh mtp2-128k-host   127k context, text, MTP-2, K/V in host RAM, prefix caching
+#   ./serve-qwen4.sh mtp2-128k-host   128k context, text, MTP-2, K/V in host RAM, prefix caching
 #   ./serve-qwen4.sh dflash2-16k      16k context, DFlash2 N=5 INT8 drafter (~199 tok/s overall, 276 code / 298 math)
 #   ./serve-qwen4.sh dflash2-n7-16k   16k context, DFlash2 N=7 INT8 drafter (~174 tok/s overall, 260 code / 288 math)
 #   ./serve-qwen4.sh mtp4-32k         32k context, MTP-4 (~200 tok/s overall, 3.0 tok/step)
@@ -54,13 +54,15 @@ HERE=$(dirname "$(realpath "$0")")
 #       visionmtp2hostN   = visionstreamhostN + MTP-2 (graphs for [1, 3])
 #
 # "server peak" is the server's own VRAM (card peak minus desktop baseline) under a near-full prompt or
-# --bench-mtp 512 stress run (2026-12-08, patches 0001-0010 + INT8 HC + fused multi-token MoE). Profiles not
-# re-measured on 2026-12-09 now peak lower than listed (INT8 HC built without fp16 holes, shared QSA top-k buffer,
-# one QSA scoring kernel, 4 MiB hipBLASLt workspace, 32 MiB QSA logits buffer: -230 MiB at 64k vision + MTP-2).
-#   vision-mtp2-128k-host 14,602 MiB  128k needle 5/5 + 2 cached follow-ups (1.4-1.7 s), 1 MP images, sampled
-#                         and greedy requests, 2026-12-09 server; fdinfo 14,543; 166.5 tok/s median served decode
-#   vision-mtp2-256k-host 14,842 MiB  258k needle 5/5 (180 s prefill) + cached follow-up; fdinfo 14,759; 167.6 tok/s
-#   mtp2-128k-host        14,604 MiB  128k needle 5/5 + cached follow-up; 155.8 tok/s median served decode
+# --bench-mtp 512 stress run (2026-12-08/09, patches 0001-0012 + INT8 HC + fused multi-token MoE + VRAM pass).
+# Profiles not re-measured after the 2026-12-09 VRAM pass now peak ~200-350 MiB lower than listed (host-init
+# streamed vision, elided HiSparse Octave shadow tables, slim exact ring, RDNA4 Triton top-k/top-p & HiSparse
+# sort, packed FP8 indexer, PyTorch hipBLASLt prefill GEMMs, shared MoE Wbuf, RECON_SLICE_N=8192, patch 0012).
+#   vision-mtp2-256k-host 14,448 MiB  258k needle 5/5 (181 s prefill) + 2 cached follow-ups (1.8-2.0 s), 640x480
+#                         image (0.8-0.9 s), sampled + greedy, 2026-12-09 server; fdinfo 14,290; 180.6 tok/s served
+#   vision-mtp2-128k-host 14,410 MiB  128k needle 5/5 (84.5 s) + 2 cached follow-ups (1.6-2.2 s), 640x480 image,
+#                         sampled + greedy, 2026-12-09 server; fdinfo 14,176; 180.2 tok/s median served decode
+#   mtp2-128k-host       ~14,410 MiB  text-only equivalent of vision-mtp2-128k-host
 #   64k             ~14,270 MiB  (129.3 tok/s offline; -160 MiB vs pre-INT8-HC 14,431 MiB)
 #   256k-host       ~14,430 MiB  250k prompt + 2 cached follow-ups, 2 GiB pinned host KV
 #   mtp2-64k         14,860 MiB  208.1 tok/s offline (11.24 ms/step; 239 code / 245 math)
@@ -70,12 +72,12 @@ HERE=$(dirname "$(realpath "$0")")
 #   dflash2-n7-16k   14,857 MiB  174.1 tok/s offline (17.59 ms/step; 260 code / 288 math; 12.37 GiB weights)
 # The headroom check allows the desktop 15,900 MiB minus the peak (card total 16,304 MiB).
 PROFILES=(
-  "vision-mtp2-128k-host | 130048 |  629145600 | 14610 | octave_k3v4 | 0 | visionmtp2host2"
-  "vision-mtp2-256k-host | 259072 |  754974720 | 14850 | octave_k3v4 | 0 | visionmtp2host2"
+  "vision-mtp2-256k-host | 262144 |  629145600 | 14450 | octave_k3v4 | 0 | visionmtp2host2"
+  "vision-mtp2-128k-host | 131072 |  574619648 | 14410 | octave_k3v4 | 0 | visionmtp2host2"
   "256k-host        | 262144 |  566231040 | 14430 | octave_k3v4 | 0 | host2"
   "mtp3-64k         |  65536 |  629145600 | 14861 | octave_k3v4 | 0 | mtp3"
   "mtp2-64k         |  65536 |  629145600 | 14860 | octave_k3v4 | 0 | mtp2"
-  "mtp2-128k-host   | 130048 |  629145600 | 14610 | octave_k3v4 | 0 | mtp2host2"
+  "mtp2-128k-host   | 131072 |  574619648 | 14410 | octave_k3v4 | 0 | mtp2host2"
   "dflash2-16k      |  16384 |  680000000 | 14645 | octave_k3v4 | 0 | dflash5"
   "dflash2-n7-16k   |  16384 |  870000000 | 14857 | octave_k3v4 | 0 | dflash7"
   "mtp4-32k         |  32768 |  680000000 | 14948 | octave_k3v4 | 0 | mtp4"
@@ -91,9 +93,9 @@ PROFILES=(
   "vision-128k      | 131072 |  943718400 | 14830 | octave_k3v4 | 0 | visioncpu"
   "fp8-48k          |  49152 |  704643072 | 14385 | fp8         | 0 | text"
 )
-# 127k, not 253k: the plugin sizes --max-model-len so one full request fits the KV pool, and 128k leaves the
-# desktop ~1.3 GiB (253k: ~1.05 GiB)
-DEFAULT_PROFILE=vision-mtp2-128k-host
+# Full 256k + vision + MTP-2 + prefix caching now peaks at 14,290 MiB fdinfo (14,448 MiB server_own), leaving
+# ~1,450 MiB for the desktop (~1,610 MiB against fdinfo) — lower than the previous 128k default.
+DEFAULT_PROFILE=vision-mtp2-256k-host
 VRAM_LIMIT_MIB=15900
 CAPTURE_1='{"cudagraph_capture_sizes":[1]}'
 CAPTURE_12='{"cudagraph_capture_sizes":[1,2]}'
@@ -109,7 +111,10 @@ MTP_4='{"method":"mtp","num_speculative_tokens":4}'
 # HiSparse with MTP-2: the residency resolver keeps 2 x (query rows x 2,051 selected + 1) words per request in
 # LDS; at 3 query rows that fits 64 KiB only with the hot-row ring at <= 6,153 rows (63,882 bytes; the default
 # 10,255 does not fit). MTP-3 (4 rows) does not fit at any ring size.
-HISPARSE_MTP2='{"hisparse_config":{"device_buffer_size":6153}}'
+# indexer_kv_dtype="fp8" packs 2x compressed indexer pages per unified HMA block (4,352 tokens/block vs 2,176),
+# freeing ~64 MiB at 128k / ~128 MiB at 256k at +0.0005 long-context KL and 5/5 258k needle recall.
+HISPARSE_FP8='{"indexer_kv_dtype":"fp8"}'
+HISPARSE_MTP2='{"hisparse_config":{"device_buffer_size":6153},"indexer_kv_dtype":"fp8"}'
 DFLASH_DIR=${DFLASH_DIR:-$HOME/models/qwen4-35b-a3b-dflash2}
 # Common to every profile (measured working set, experiments/0030-vllm-main):
 #   one sequence; 1,024-token prefill chunks; no prefix caching except in the host modes (PREFIX_ARGS).
@@ -185,7 +190,8 @@ case "$MODE" in
     HOST_GIB=${MODE##*host}
     case "$MODE" in
       mtp1*) export EXL3_TEXT_ONLY=1
-        SPEC_ARGS=(--language-model-only --speculative-config "$MTP_1" --compilation-config "$CAPTURE_12")
+        SPEC_ARGS=(--language-model-only --speculative-config "$MTP_1" --compilation-config "$CAPTURE_12"
+          --attention-config "$HISPARSE_FP8")
         PREFIX_ARGS=(--enable-prefix-caching) ;;
       mtp2*) export EXL3_TEXT_ONLY=1
         SPEC_ARGS=(--language-model-only --speculative-config "$MTP_2" --compilation-config "$CAPTURE_13"
@@ -195,13 +201,17 @@ case "$MODE" in
         SPEC_ARGS=(--speculative-config "$MTP_2" --compilation-config "$CAPTURE_13" --attention-config "$HISPARSE_MTP2")
         PREFIX_ARGS=(--enable-prefix-caching) ;;
       duo*) export EXL3_TEXT_ONLY=1
-        SPEC_ARGS=(--language-model-only --max-num-seqs 2 --compilation-config "$CAPTURE_12")
+        SPEC_ARGS=(--language-model-only --max-num-seqs 2 --compilation-config "$CAPTURE_12"
+          --attention-config "$HISPARSE_FP8")
         PREFIX_ARGS=(--enable-prefix-caching) ;;
-      visioncpu*) export EXL3_TEXT_ONLY=0 EXL3_VISION_CPU=1; SPEC_ARGS=(--compilation-config "$CAPTURE_1")
+      visioncpu*) export EXL3_TEXT_ONLY=0 EXL3_VISION_CPU=1
+        SPEC_ARGS=(--compilation-config "$CAPTURE_1" --attention-config "$HISPARSE_FP8")
         PREFIX_ARGS=(--enable-prefix-caching) ;;
-      visionstream*) export EXL3_TEXT_ONLY=0 EXL3_VISION_STREAM=1; SPEC_ARGS=(--compilation-config "$CAPTURE_1")
+      visionstream*) export EXL3_TEXT_ONLY=0 EXL3_VISION_STREAM=1
+        SPEC_ARGS=(--compilation-config "$CAPTURE_1" --attention-config "$HISPARSE_FP8")
         PREFIX_ARGS=(--enable-prefix-caching) ;;
-      *) export EXL3_TEXT_ONLY=1; SPEC_ARGS=(--language-model-only --compilation-config "$CAPTURE_1")
+      *) export EXL3_TEXT_ONLY=1
+        SPEC_ARGS=(--language-model-only --compilation-config "$CAPTURE_1" --attention-config "$HISPARSE_FP8")
         PREFIX_ARGS=(--enable-prefix-caching) ;;
     esac
     MODE_ARGS=("${SPEC_ARGS[@]}"
@@ -227,7 +237,7 @@ if ! grep -q '"Qwen4MoeForConditionalGeneration"' "$MODEL_DIR/config.json"; then
   echo "warning: $MODEL_DIR is not a Qwen4MoeForConditionalGeneration checkpoint; these profiles are sized for" \
     "Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB" >&2
 fi
-if [[ $MODE == mtp* ]] && [ ! -f "$MODEL_DIR/MTP_HEAD.txt" ]; then
+if [[ $MODE == *mtp* ]] && [ ! -f "$MODEL_DIR/MTP_HEAD.txt" ]; then
   echo "note: $MODEL_DIR carries the checkpoint's original MTP head; Qwen's updated head (README step 2) accepts more drafts" >&2
 fi
 if [[ $MODE == dflash* ]] && [ ! -f "$DFLASH_DIR/config.json" ]; then

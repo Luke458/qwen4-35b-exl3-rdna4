@@ -1,0 +1,271 @@
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_devctx.cuh b/exllamav3/exllamav3_ext/quant/exl3_devctx.cuh
+index 80dc3ae..31c7f7a 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_devctx.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_devctx.cuh
+@@ -4,7 +4,11 @@
+ #include <mutex>
+ 
+ // Max allowable output size, in tiles. Used to allocate global lock buffer per device for sync across threadblocks
++#ifdef EXL3_SLIM_SERVING
++#define MAX_TILES_C (131072)
++#else
+ #define MAX_TILES_C (1024 * 1024)
++#endif
+ #define MAX_BARRIERS 1024
+ #define BARRIER_LOCKS_OFFSET MAX_TILES_C
+ 
+@@ -15,7 +19,11 @@
+ #define MOE_SCHED_INTS (2 + MOE_MAX_GROUPS)
+ 
+ // Workspace size
++#ifdef EXL3_SLIM_SERVING
++#define WORKSPACE_SIZE (4*1024*1024)
++#else
+ #define WORKSPACE_SIZE (16*1024*1024)
++#endif
+ 
+ #define MAX_DEVICES 16
+ #define CC_OLD        1
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_rdna.hip b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_rdna.hip
+index 28d1a7c..5366d96 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_rdna.hip
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_rdna.hip
+@@ -668,9 +668,24 @@ static Exl3GemvGraphParams* exl3_gemv_graph_param_block(int device, bool allow_a
+ 
+ static void exl3_gemv_graph_prewarm(int device)
+ {
++#ifndef EXL3_SLIM_SERVING
+     (void) exl3_gemv_graph_param_block(device, true);
++#else
++    (void) device;
++#endif
+ }
+ 
++#ifdef EXL3_SLIM_SERVING
++bool exl3_gemv_graph_try_launch
++(
++    const half*, const uint16_t*, void*, const half*, half*, const half*,
++    int, int, int, int, int, bool, int, cudaStream_t, Graph*
++)
++{
++    return false;
++}
++#else
++
+ // Prologue: argument order 0-5 is load-bearing -- these indices are the graph
+ // patch sites, recorded in the cooperative kernel's order so the upstream
+ // callers' params subsequences match. B, C and svh take no part in this
+@@ -975,3 +990,4 @@ bool exl3_gemv_graph_try_launch
+ 
+     return true;
+ }
++#endif
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_kernel_map_rdna.hip b/exllamav3/exllamav3_ext/rocm/quant/exl3_kernel_map_rdna.hip
+index 1285f03..d7593d5 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_kernel_map_rdna.hip
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_kernel_map_rdna.hip
+@@ -14,6 +14,7 @@ namespace cg = cooperative_groups;
+ #include <mutex>
+ #include "exl3_kernel_map_rdna.hip.h"
+ #include "../../quant/exl3_devctx.cuh"
++#ifndef EXL3_SLIM_SERVING
+ #include "../../quant/comp_units/exl3_comp_unit_1.cuh"
+ #include "../../quant/comp_units/exl3_comp_unit_2.cuh"
+ #include "../../quant/comp_units/exl3_comp_unit_3.cuh"
+@@ -22,6 +23,7 @@ namespace cg = cooperative_groups;
+ #include "../../quant/comp_units/exl3_comp_unit_6.cuh"
+ #include "../../quant/comp_units/exl3_comp_unit_7.cuh"
+ #include "../../quant/comp_units/exl3_comp_unit_8.cuh"
++#endif
+ 
+ int exl3_gemm_num_kernel_shapes()
+ {
+@@ -274,6 +276,7 @@ bool exl3_gemm_shape_compat(int shape_idx, int size_m, int size_k, int size_n, i
+     return exl3_gemm_smem_bytes(K, shape_idx) <= exl3_rdna_smem_budget(-1);
+ }
+ 
++#ifndef EXL3_SLIM_SERVING
+ // Instance tables, [K][cb] -> array indexed by shape_idx. Row 0 unused (no K = 0 instances)
+ 
+ #define EXL3_KERNEL_TABLE_ROW(fp, K) \
+@@ -312,6 +315,7 @@ static fp_exl3_mgemm_kernel* const tab_mgemm_fp16[9][3] =
+     EXL3_MKERNEL_TABLE_ROW(fp16, 4), EXL3_MKERNEL_TABLE_ROW(fp16, 5), EXL3_MKERNEL_TABLE_ROW(fp16, 6),
+     EXL3_MKERNEL_TABLE_ROW(fp16, 7), EXL3_MKERNEL_TABLE_ROW(fp16, 8)
+ };
++#endif
+ 
+ fp_exl3_gemm_kernel select_exl3_gemm_kernel
+ (
+@@ -354,7 +358,12 @@ fp_exl3_gemm_kernel select_exl3_gemm_kernel
+     }
+ 
+     TORCH_CHECK(K >= 1 && K <= 8 && cb >= 0 && cb <= 2, "No kernel for GEMM shape");
++#ifdef EXL3_SLIM_SERVING
++    TORCH_CHECK(false, "cooperative exl3_gemm kernel omitted in EXL3_SLIM_SERVING=1 build (rebuild with EXL3_SLIM_SERVING=0)");
++    return nullptr;
++#else
+     return (c_fp32 ? tab_gemm_fp32 : tab_gemm_fp16)[K][cb][shape_idx];
++#endif
+ }
+ 
+ fp_exl3_mgemm_kernel select_exl3_mgemm_kernel
+@@ -398,19 +407,32 @@ fp_exl3_mgemm_kernel select_exl3_mgemm_kernel
+     }
+ 
+     TORCH_CHECK(K >= 1 && K <= 8 && cb >= 0 && cb <= 2, "No kernel for GEMM shape");
++#ifdef EXL3_SLIM_SERVING
++    TORCH_CHECK(false, "cooperative exl3_mgemm kernel omitted in EXL3_SLIM_SERVING=1 build (rebuild with EXL3_SLIM_SERVING=0)");
++    return nullptr;
++#else
+     return (c_fp32 ? tab_mgemm_fp32 : tab_mgemm_fp16)[K][cb][shape_idx];
++#endif
+ }
+ 
+ 
+ fp_exl3_gemm_kernel get_gemm_kernel_ptr(int K, int shape_idx, bool c_fp32, int cb)
+ {
+     TORCH_CHECK(K >= 1 && K <= 8 && cb >= 0 && cb <= 2, "No kernel for GEMM shape");
++#ifdef EXL3_SLIM_SERVING
++    return nullptr;
++#else
+     return (c_fp32 ? tab_gemm_fp32 : tab_gemm_fp16)[K][cb][shape_idx];
++#endif
+ }
+ 
+ 
+ fp_exl3_mgemm_kernel get_mgemm_kernel_ptr(int K, int shape_idx, bool c_fp32, int cb)
+ {
+     TORCH_CHECK(K >= 1 && K <= 8 && cb >= 0 && cb <= 2, "No kernel for GEMM shape");
++#ifdef EXL3_SLIM_SERVING
++    return nullptr;
++#else
+     return (c_fp32 ? tab_mgemm_fp32 : tab_mgemm_fp16)[K][cb][shape_idx];
++#endif
+ }
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_moe_rdna.hip b/exllamav3/exllamav3_ext/rocm/quant/exl3_moe_rdna.hip
+index 7f54ebd..6d1ee44 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_moe_rdna.hip
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_moe_rdna.hip
+@@ -67,6 +67,9 @@ static int moe_tile_n_override()
+     return v;
+ }
+ 
++#ifdef EXL3_SLIM_SERVING
++fp_exl3_moe_kernel exl3_moe_kernel_instances[36] = {};
++#else
+ fp_exl3_moe_kernel exl3_moe_kernel_instances[] =
+ {
+     // [K][cb - 1][N_off]: K = 0 switches Kg/Ku/Kd at runtime, K > 0 = compile-time Kg = Ku = Kd
+@@ -80,6 +83,7 @@ fp_exl3_moe_kernel exl3_moe_kernel_instances[] =
+     exl3_moe_kernel_k7_n128_cb1(), exl3_moe_kernel_k7_n256_cb1(), exl3_moe_kernel_k7_n128_cb2(), exl3_moe_kernel_k7_n256_cb2(),
+     exl3_moe_kernel_k8_n128_cb1(), exl3_moe_kernel_k8_n256_cb1(), exl3_moe_kernel_k8_n128_cb2(), exl3_moe_kernel_k8_n256_cb2()
+ };
++#endif
+ 
+ // RDNA: the 32 / 64-row tile instances (exl3_moe_kernel_instances_m32 / _m64 upstream)
+ // are not built here -- exl3_gemm_inner_rdna.hip.h implements TILESIZE_M == 16 only.
+@@ -202,6 +206,10 @@ void exl3_moe
+     const int m_tile
+ )
+ {
++#ifdef EXL3_SLIM_SERVING
++    TORCH_CHECK(false, "fused exl3_moe kernel omitted in EXL3_SLIM_SERVING=1 build (rebuild with EXL3_SLIM_SERVING=0)");
++    return;
++#endif
+     const at::cuda::OptionalCUDAGuard device_guard(hidden_state.device());
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+ 
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/quantize_rdna.hip b/exllamav3/exllamav3_ext/rocm/quant/quantize_rdna.hip
+index 1e37530..b741097 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/quantize_rdna.hip
++++ b/exllamav3/exllamav3_ext/rocm/quant/quantize_rdna.hip
+@@ -42,6 +42,7 @@
+ #include "../../quant/comp_units/quantize_tiles_instances.cuh"
+ #include "quantize_tiles_kernel_rdna.hip.h"
+ 
++#ifndef EXL3_SLIM_SERVING
+ #define __(i, cb) quantize_tiles_kernel_k##i##_cb##cb()
+ static const std::array<fp_quantize_tiles_kernel, 24> quantize_tiles_kernel_instances
+ {
+@@ -76,6 +77,7 @@ static const std::array<fp_quantize_tiles_kernel, 8> quantize_tiles_optimized_in
+     __(1), __(2), __(3), __(4), __(5), __(6), __(7), __(8)
+ };
+ #undef __
++#endif
+ 
+ 
+ // RDNA: quantize_codebook (the global LUT of the sm_120 dense specialisation) is not
+@@ -113,6 +115,7 @@ struct QtLaunch
+     int blocks_per_sm;
+ };
+ 
++#ifndef EXL3_SLIM_SERVING
+ static QtLaunch qt_launch(int device, int K, int cb, int L)
+ {
+     const auto* props = at::cuda::getDeviceProperties(device);
+@@ -130,16 +133,22 @@ static QtLaunch qt_launch(int device, int K, int cb, int L)
+     cuda_check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, kernel, attr.maxThreadsPerBlock, shmem));
+     return {optimized, kernel, attr.maxThreadsPerBlock, shmem, blocks_per_sm};
+ }
++#endif
+ 
+ // For the Python scratch allocation: whether the dense specialization runs for this configuration
+ // (byte / bit history layout) and the number of tiles one wave keeps resident
+ std::tuple<bool, int64_t> quantize_tiles_scratch(int device, int K, bool mcg, bool mul1, int L)
+ {
++#ifdef EXL3_SLIM_SERVING
++    TORCH_CHECK(false, "quantize_tiles omitted in EXL3_SLIM_SERVING=1 build (rebuild with EXL3_SLIM_SERVING=0)");
++    return {false, 0};
++#else
+     const c10::cuda::CUDAGuard device_guard(device);
+     TORCH_CHECK(K >= 1 && K <= 8, "quantize_tiles_scratch: K must be 1..8");
+     TORCH_CHECK(L == 256 || (L == 160 && mul1), "quantize_tiles_scratch: length 160 requires the mul1 codebook");
+     auto launch = qt_launch(device, K, mul1 ? 2 : mcg ? 1 : 0, L);
+     return {launch.optimized, (int64_t) launch.blocks_per_sm * DevCtx::instance().get_num_sms(device)};
++#endif
+ }
+ 
+ 
+@@ -155,6 +164,10 @@ void quantize_tiles
+     bool mul1
+ )
+ {
++#ifdef EXL3_SLIM_SERVING
++    TORCH_CHECK(false, "quantize_tiles omitted in EXL3_SLIM_SERVING=1 build (rebuild with EXL3_SLIM_SERVING=0)");
++    return;
++#else
+     const at::cuda::OptionalCUDAGuard device_guard(input_tiles.device());
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+ 
+@@ -230,6 +243,7 @@ void quantize_tiles
+         );
+         cuda_check(cudaPeekAtLastError());
+     }
++#endif
+ }
+ 
+ template <typename T>
+diff --git a/setup.py b/setup.py
+index 82e9184..2d6e32a 100644
+--- a/setup.py
++++ b/setup.py
+@@ -180,6 +180,8 @@ def _collect_sources():
+             if IS_ROCM:
+                 if any(x in norm for x in ROCM_EXCLUDE):
+                     continue
++                if os.environ.get("EXL3_SLIM_SERVING") == "1" and "rocm/quant/comp_units_rdna/" in norm:
++                    continue
+             else:
+                 # CUDA build never sees the ROCm tree or .hip files
+                 if in_rocm_tree or is_hip_only:
+@@ -429,6 +431,10 @@ class HIPBuildExtension(build_ext):
+                       "~1.4-1.6x slower MoE -- bisect setting)")
+             defines.append(f"-DEXL3_RDNA_MOE_TILESIZE_K={moe_tk}")
+ 
++        if os.environ.get("EXL3_SLIM_SERVING") == "1":
++            print("exllamav3: EXL3_SLIM_SERVING=1 (omitting unused cooperative GEMM / fused MoE / quantizer / graph-GEMV fatbin kernels)")
++            defines.append("-DEXL3_SLIM_SERVING=1")
++
+         # Warnings from code we do not own, which otherwise fire by the thousand.
+         quiet = [] if os.environ.get("EXLLAMA_VERBOSE_BUILD") == "1" else [
+             "-Wno-unused-command-line-argument",

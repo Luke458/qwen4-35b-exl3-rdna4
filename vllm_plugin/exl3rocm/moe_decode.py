@@ -38,6 +38,130 @@ DEDUP_SHARED_ENV = "EXL3_MOE_DEDUP_SHARED"
 
 _sf_buffers: dict = {}
 
+# EXL3_MOE_DEFER_COMBINE=1 (default): a decode MoE block returns its output buffer with the combine (weighted sum of
+# the routed outputs + sigmoid(x . gate) * shared) not yet launched. Its consumer, the next hyper-connection
+# combine_and_mix (hc_decode.py), runs the combine and the HC combine + RMSNorm in one kernel (moe_combine_hc_norm,
+# bitwise the two kernels it replaces). Every other path that could read the buffer runs the deferred combine first
+# (flush_pending): GatedResidual.combine, the fallbacks of combine_and_mix, the next MoE block.
+DEFER_ENV = "EXL3_MOE_DEFER_COMBINE"
+_pending: list = [None]  # (out, args, launch) of the one deferred combine
+_consumer: list = [False]  # set by hc_decode.install(): GatedResidual consumes or flushes deferred combines
+_ck = None
+
+
+def _defer(out, args, launch):
+    flush_pending()
+    if not _consumer[0] or os.environ.get(DEFER_ENV, "1") == "0":
+        launch()
+        return out
+    _pending[0] = (out, args, launch)
+    return out
+
+
+def flush_pending():
+    """Launch a deferred combine, if any (its output buffer then holds the block output)."""
+    p = _pending[0]
+    if p is not None:
+        _pending[0] = None
+        p[2]()
+
+
+def take_pending(t):
+    """The deferred combine whose output buffer is `t` (removed from the queue), else None after flushing."""
+    p = _pending[0]
+    if p is None:
+        return None
+    if p[0].data_ptr() == t.data_ptr() and p[0].shape == t.shape and p[0].stride() == t.stride():
+        _pending[0] = None
+        return p
+    flush_pending()
+    return None
+
+
+def _combine_hc_kernel():
+    global _ck
+    if _ck is None:
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def moe_combine_hc_norm(d_ptr, w_ptr, o_ptr, sh_ptr, x_ptr, g_ptr, sh_stride, x_stride, o_stride,
+                                res_ptr, inj_ptr, nw_ptr, out_ptr, y_ptr, stride_res, stride_inj, stride_out,
+                                stride_y, HC_DIM: tl.constexpr, HC: tl.constexpr, K: tl.constexpr, HP: tl.constexpr,
+                                W_SHARED: tl.constexpr, EPS: tl.constexpr, BLOCK_SIZE: tl.constexpr):
+            # moe_ops.moe_combine_shared (block = fp16(sum_j w_j d_j + sigmoid(x . g) * shared)) followed by vLLM's
+            # _hc_combine_norm_kernel (ops/hc.py) on that block, same arithmetic and rounding points; program
+            # (row, stream) recomputes the block for its stream, stream 0 also stores it.
+            HC_PAD: tl.constexpr = triton.next_power_of_2(HC)
+            NUM_TILES: tl.constexpr = triton.cdiv(HC_DIM, BLOCK_SIZE)
+            NUM_TILES_PAD: tl.constexpr = triton.next_power_of_2(NUM_TILES)
+            row = tl.program_id(0).to(tl.int64)
+            stream = tl.program_id(1)
+
+            hs = tl.arange(0, HP)
+            t = tl.program_id(0)  # int32 offsets as moe_combine_shared: the same load width and reduction order
+            xv = tl.load(x_ptr + t * x_stride + hs, mask=hs < HC_DIM, other=0.0).to(tl.float32)
+            gv = tl.load(g_ptr + hs, mask=hs < HC_DIM, other=0.0).to(tl.float32)
+            gate = 1.0 / (1.0 + tl.exp(-tl.sum(xv * gv, 0)))
+
+            offs_hc = tl.arange(0, HC_PAD)
+            mask_hc = offs_hc < HC
+            tile_ids = tl.arange(0, NUM_TILES_PAD)
+            offs_inner = tile_ids[:, None] * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)[None, :]
+            mask_inner = offs_inner < HC_DIM
+            offs = stream * HC_DIM + offs_inner
+            w_offs = offs_inner if W_SHARED else offs
+
+            res = tl.load(res_ptr + row * stride_res + offs, mask_inner, other=0.0)
+            inj = tl.load(inj_ptr + row * stride_inj + offs_hc, mask_hc, other=0.0)
+            acc = gate * tl.load(sh_ptr + t * sh_stride + offs_inner, mask=mask_inner, other=0.0).to(tl.float32)
+            # moe_combine_shared compiles to gate*shared, then one FMA per routed output in order, the last one
+            # with its fp16 store as v_fma_mix{lo,hi}_f16 (one rounding from the exact a*b+c to fp16). Spelled
+            # out here: on the 2-D tile the compiler would contract gate*shared into the first FMA instead, and
+            # round the last sum to fp32 before fp16.
+            for j in tl.static_range(K - 1):
+                wj = tl.load(w_ptr + t * K + j).to(tl.float32)
+                acc = tl.fma(wj, tl.load(d_ptr + (t * K + j) * HC_DIM + offs_inner, mask=mask_inner, other=0.0), acc)
+            wl = tl.load(w_ptr + t * K + K - 1).to(tl.float32) + tl.zeros_like(acc)
+            dl = tl.load(d_ptr + (t * K + K - 1) * HC_DIM + offs_inner, mask=mask_inner, other=0.0)
+            bits = tl.inline_asm_elementwise("v_mov_b32 $0, 0\n v_fma_mixlo_f16 $0, $1, $2, $3", "=&v,v,v,v",
+                                             [wl, dl, acc], dtype=tl.int32, is_pure=True, pack=1)
+            block = (bits & 0xFFFF).to(tl.uint16).to(tl.float16, bitcast=True)
+            if stream == 0:
+                tl.store(o_ptr + t * o_stride + offs_inner, block, mask=mask_inner)
+
+            inj = 2.0 * tl.sigmoid(inj.to(tl.float32) / HC)
+            inj = tl.sum(tl.where(offs_hc == stream, inj, 0.0))
+            out = (res.to(tl.float32) + block.to(tl.float32) * inj).to(out_ptr.dtype.element_ty)
+            tl.store(out_ptr + row * stride_out + offs, out, mask=mask_inner)
+            out = out.to(tl.float32)
+            sum_sq = tl.sum(tl.sum(out * out, axis=1), axis=0)
+            rrms = tl.rsqrt(sum_sq / HC_DIM + EPS)
+            w = tl.load(nw_ptr + w_offs, mask_inner, other=0.0)
+            y = out * rrms
+            y += y * w.to(tl.float32)
+            tl.store(y_ptr + row * stride_y + offs, y, mask_inner)
+
+        _ck = moe_combine_hc_norm
+    return _ck
+
+
+def moe_combine_hc_norm(pend, residual, injection, norm_weight, eps, hc_count):
+    """The deferred MoE combine `pend` (take_pending) + vLLM's hc_combine_norm: (new residual, normed input)."""
+    o, a, _ = pend
+    N, DIM = residual.shape
+    H = DIM // hc_count
+    assert H == a["H"] and N == a["T"] and residual.stride(1) == 1 and injection.stride(1) == 1
+    assert norm_weight.is_contiguous() and norm_weight.numel() in (H, DIM)
+    out = residual.new_empty(residual.shape)
+    y = residual.new_empty(residual.shape)
+    _combine_hc_kernel()[(N, hc_count)](
+        a["d"], a["w"], o, a["sh"], a["x"], a["g"], a["sh"].stride(0), a["x"].stride(0), o.stride(0),
+        residual, injection, norm_weight, out, y, residual.stride(0), injection.stride(0), out.stride(0),
+        y.stride(0), HC_DIM=H, HC=hc_count, K=a["k"], HP=1 << (H - 1).bit_length(),
+        W_SHARED=norm_weight.numel() == H, EPS=eps, BLOCK_SIZE=512, num_warps=4)
+    return out, y
+
 
 class _SharedFused:
     """One-token MoE block in 4 kernels besides the router GEMM (fork patch 0009): route, one gate/up launch for
@@ -148,10 +272,12 @@ class _SharedFused:
         assert ok, "exl3rocm: fused dedup shared-expert MoE launch declined a checked shape"
         out = torch.empty((T, H), dtype=torch.float16, device=x.device)
         BLOCK = 256
-        tk[3][(T, triton_cdiv(H, BLOCK))](
-            d, w, out, sh_out, x, gate_w, H, out.stride(0), sh_out.stride(0), x.stride(0),
-            K=k, BLOCK=BLOCK, HP=1 << (H - 1).bit_length())
-        return out
+
+        def launch():
+            tk[3][(T, triton_cdiv(H, BLOCK))](
+                d, w, out, sh_out, x, gate_w, H, out.stride(0), sh_out.stride(0), x.stride(0),
+                K=k, BLOCK=BLOCK, HP=1 << (H - 1).bit_length())
+        return _defer(out, dict(d=d, w=w, sh=sh_out, x=x, g=gate_w, k=k, T=T, H=H), launch)
 
     def __call__(self, ex, x, logits, gate_w):
         from .moe_ops import _triton_kernels, triton_cdiv
@@ -177,10 +303,13 @@ class _SharedFused:
         assert ok, "exl3rocm: fused shared-expert MoE launch declined a checked shape"
         out = torch.empty((1, H), dtype=torch.float16, device=x.device)
         BLOCK = 256
-        tk[3][(1, triton_cdiv(H, BLOCK))](
-            d, w, out, self.sh_out, x, gate_w, H, out.stride(0), self.sh_out.stride(0), x.stride(0),
-            K=k, BLOCK=BLOCK, HP=1 << (H - 1).bit_length())
-        return out
+        sh_out = self.sh_out
+
+        def launch():
+            tk[3][(1, triton_cdiv(H, BLOCK))](
+                d, w, out, sh_out, x, gate_w, H, out.stride(0), sh_out.stride(0), x.stride(0),
+                K=k, BLOCK=BLOCK, HP=1 << (H - 1).bit_length())
+        return _defer(out, dict(d=d, w=w, sh=sh_out, x=x, g=gate_w, k=k, T=1, H=H), launch)
 
 
 def _eligible(block):
@@ -233,6 +362,7 @@ def install():
     orig = cls.forward
 
     def forward(self, hidden_states, already_sequence_parallel: bool = False):
+        flush_pending()
         st = self.__dict__.get("_exl3_md")
         if st is None:
             ex = _eligible(self)

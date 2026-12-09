@@ -56,6 +56,9 @@ _FUSED_COMBINE = os.environ.get("EXL3_MOE_FUSED_COMBINE", "1") != "0"
 # decode/spec-verify batch (T=2..8), loading each distinct expert's weights once instead of once per slot.
 _MOE_DEDUP = os.environ.get("EXL3_MOE_DEDUP", "1") != "0"
 _MOE_DEDUP_MIN_T = int(os.environ.get("EXL3_MOE_DEDUP_MIN_T", "2"))
+# EXL3_TORCH_HGEMM=1 (default): use torch.bmm (PyTorch hipBLASLt) instead of ext.hgemm_batched
+# (which triggers hipblasGemmStridedBatchedEx + DevCtx::get_ws 16 MiB raw cudaMalloc -> +42 MiB VRAM).
+_TORCH_HGEMM = os.environ.get("EXL3_TORCH_HGEMM", "1") != "0"
 
 
 def _has_mgemv_dedup():
@@ -129,7 +132,7 @@ def _triton_kernels():
                 acc += wj * tl.load(d_ptr + (t * K + j) * H + offs, mask=m, other=0.0)
             tl.store(o_ptr + t * o_stride + offs, acc.to(tl.float16), mask=m)
 
-        @triton.jit
+        @triton.jit(do_not_specialize=["S", "E"])
         def moe_slot_index(ids_ptr, idx_ptr, S, E, BLOCK: tl.constexpr, DOUBLE: tl.constexpr):
             # idx[0, :S] = ids; with DOUBLE also idx[0, S:2S] = ids + E (the up half of the gate/up table)
             offs = tl.arange(0, BLOCK)
@@ -657,16 +660,35 @@ class Exl3Experts:
             xh = torch.empty_like(xin)
             ext.had_r_128_batch(xin, xh, getattr(self, f"{p}_suh"), None, ids_d, cmax, 1.0)
             y = torch.empty((B, cmax, n), dtype=out_dtype, device=dev)
-            ext.hgemm_batched(xh.view(B, cmax, -1), W, y)
+            if _TORCH_HGEMM and out_dtype == torch.float16:
+                torch.bmm(xh.view(B, cmax, -1), W, out=y)
+            else:
+                ext.hgemm_batched(xh.view(B, cmax, -1), W, y)
             y2 = y.view(R, n)
             ext.had_r_128_batch(y2, y2, None, getattr(self, f"{p}_svh"), ids_d, cmax, 1.0)
             return y2
 
-        Wbuf = torch.empty(B * H * I, dtype=torch.float16, device=dev)
+        # Reuse ops._wbuf (32 MiB persistent fp16 recon buffer, idle during MoE) when B*H*I fits;
+        # avoids variable-size 2..32 MiB Wbuf allocations and caching-allocator fragmentation during prefill.
+        need_w = B * H * I
+        if os.environ.get("EXL3_MOE_SHARE_WBUF", "1") != "0":
+            from .ops import _wbuf, _weight_buffer
+            existing = _wbuf.get(dev)
+            if existing is not None and existing.numel() >= need_w:
+                Wbuf = _weight_buffer(dev, need_w)
+            else:
+                Wbuf = torch.empty(need_w, dtype=torch.float16, device=dev)
+        else:
+            Wbuf = torch.empty(need_w, dtype=torch.float16, device=dev)
         W = Wbuf.view(B, H, I)
         g = proj(xs, "gate", I, self.K_gate, self.cb_gate, torch.float16, W)
         u = proj(xs, "up", I, self.K_up, self.cb_up, torch.float16, W)
         ext.silu_mul(g, u, u, self.act_limit)
-        d = proj(u, "down", H, self.K_down, self.cb_down, torch.float32, Wbuf.view(B, I, H))
+        del g
+        d = proj(u, "down", H, self.K_down, self.cb_down,
+                 torch.float16 if _TORCH_HGEMM else torch.float32, Wbuf.view(B, I, H))
+        del u
+        if d.dtype != torch.float32:
+            d = d.float()
         d.mul_(wv.unsqueeze(1))
         acc.index_add_(0, tok, d)

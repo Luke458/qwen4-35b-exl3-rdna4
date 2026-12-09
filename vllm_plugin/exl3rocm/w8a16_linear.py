@@ -15,6 +15,7 @@ Storage format per [N, K] weight (K % 128 == 0):
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import torch
@@ -57,7 +58,7 @@ def _kernels():
         import triton
         import triton.language as tl
 
-        @triton.jit
+        @triton.jit(do_not_specialize=["M", "stride_xm", "stride_ym"])
         def w8a16_wmma_g128_kernel(
             x_ptr, wq_ptr, sc_ptr, bias_ptr, ws_ptr, ctr_ptr, y_ptr,
             M, N, K,
@@ -144,8 +145,50 @@ def _kernels():
                     )
                     tl.atomic_xchg(ctr_ptr + tile_id, 0, sem="release", scope="gpu")
 
-        _k = (triton, w8a16_wmma_g128_kernel)
+        @triton.jit
+        def w8a16_rows_kernel(
+            x_ptr, wq_ptr, sc_ptr, bias_ptr, y_ptr,
+            N, stride_xm, stride_ym,
+            M: tl.constexpr,
+            K: tl.constexpr,
+            ROWS: tl.constexpr,
+            HAS_BIAS: tl.constexpr,
+        ):
+            # Few-row GEMV: each program owns ROWS output columns over the whole K for all M rows, so the weight
+            # streams once with no Split-K workspace, counters or second pass. Each 128-group's partial dot is
+            # scaled once (fp32), instead of rounding every dequantized weight to fp16.
+            G: tl.constexpr = K // 128
+            g = tl.arange(0, G)
+            kk = g[:, None] * 128 + tl.arange(0, 128)[None, :]
+            n0 = tl.program_id(0) * ROWS
+            for r in tl.static_range(ROWS):
+                n = n0 + r
+                if n < N:
+                    w = tl.load(wq_ptr + n.to(tl.int64) * K + kk).to(tl.float32)
+                    sc = tl.load(sc_ptr + g * N + n).to(tl.float32)
+                    for m in tl.static_range(M):
+                        xv = tl.load(x_ptr + m * stride_xm + kk).to(tl.float32)
+                        acc = tl.sum(tl.sum(w * xv, axis=1) * sc, axis=0)
+                        if HAS_BIAS:
+                            acc += tl.load(bias_ptr + n).to(tl.float32)
+                        tl.store(y_ptr + m * stride_ym + n, acc.to(tl.float16))
+
+        _k = (triton, w8a16_wmma_g128_kernel, w8a16_rows_kernel)
     return _k
+
+
+# EXL3_W8A16_ROWS=1 (default): M <= ROWS_MAX_M with K <= 8192 and N <= 512 (the Qwen4 hyper-connection down
+# projection [272, 8192], 80 calls per decode step) runs w8a16_rows_kernel instead of the WMMA Split-K kernel.
+# gfx1201, weights DRAM-cold, warmed-up graph replays (bench_hc_down.py, 2026-12-09), us per call, WMMA -> rows
+# (1 row, 8 warps): M=1 8.02 -> 6.35, M=2 ~8.1 -> 6.98, M=3 8.15 -> 7.57, M=4 8.17 vs 8.23, M=6 8.19 vs 9.57.
+ROWS_ENV = "EXL3_W8A16_ROWS"
+ROWS_MAX_M = 3
+ROWS_CFG = (int(os.environ.get("EXL3_W8A16_ROWS_PER_PROG", "1")), int(os.environ.get("EXL3_W8A16_ROWS_WARPS", "8")))
+
+
+def _use_rows(m: int, n: int, k: int) -> bool:
+    return (os.environ.get(ROWS_ENV, "1") != "0" and 1 <= m <= ROWS_MAX_M and n <= 512 and k <= 8192
+            and k % GROUP_SIZE == 0 and (k // GROUP_SIZE) & (k // GROUP_SIZE - 1) == 0)
 
 
 def _pick_config(m: int, n: int, k: int) -> tuple[int, int, int, int, int]:
@@ -190,10 +233,17 @@ def _w8a16_g128_linear_impl(
         out = F.linear(x2, deq, bias.to(torch.float16) if bias is not None else None)
         return out.view(*x.shape[:-1], n)
 
-    triton, wmma_k = _kernels()
-    bm, bn, bk, sk, nw = _pick_config(m, n, k)
+    triton, wmma_k, rows_k = _kernels()
     has_bias = bias is not None
     b_ptr = bias.contiguous() if has_bias else y
+    if _use_rows(m, n, k):
+        rows, nw = ROWS_CFG
+        rows_k[(triton.cdiv(n, rows),)](
+            x2, wq, sc_t, b_ptr, y, n, x2.stride(0), y.stride(0),
+            M=m, K=k, ROWS=rows, HAS_BIAS=has_bias, num_warps=nw,
+        )
+        return y.view(*x.shape[:-1], n)
+    bm, bn, bk, sk, nw = _pick_config(m, n, k)
     n_tiles_m = triton.cdiv(m, bm)
     n_tiles_n = triton.cdiv(n, bn)
     if sk > 1:

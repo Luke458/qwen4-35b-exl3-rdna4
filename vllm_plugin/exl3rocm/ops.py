@@ -19,9 +19,9 @@ import torch
 
 _ext = None
 GEMM_MAX_ROWS = int(os.environ.get("EXL3_GEMM_MAX_ROWS", "1"))
-# widest non-lm_head layer (17408): no extra slicing for model layers, and the shared
-# reconstruction buffer is 178 MB instead of 335 MB (lm_head slices at 17408)
-RECON_SLICE_N = int(os.environ.get("EXL3_RECON_SLICE_N", "17408"))
+# widest Qwen4 non-lm_head layer is 8192 (q_proj / in_proj_qkv / ple.kv_proj -> 32 MiB shared recon buffer
+# instead of 68 MiB at 17408; lm_head slices at 8192 only on M > 16 calls like prompt_logprobs).
+RECON_SLICE_N = int(os.environ.get("EXL3_RECON_SLICE_N", "8192"))
 # rows 2..MR_MAX use the multi-row GEMV when the extension has it (patch 0002)
 MR_MAX = int(os.environ.get("EXL3_MR_MAX", "16"))
 # rows 2..ROWWISE_MAX the multi-row GEMV cannot take (it is mul1-only: mcg checkpoints such as
@@ -40,6 +40,10 @@ def _has_mr(E):
 # Extensions limited to M<=8 decline M>8 and fall through cleanly. EXL3_MR_FUSED=0 restores previous dispatch.
 MRF_MAX = int(os.environ.get("EXL3_MRF_MAX", "16"))
 _MRF_ON = os.environ.get("EXL3_MR_FUSED", "1") != "0"
+# EXL3_TORCH_HGEMM=1 (default): use torch.mm (PyTorch's already-loaded hipBLASLt handle) instead of
+# exllamav3_ext's hgemm_recon (which calls hipblasGemmEx + DevCtx::get_ws 16 MiB raw cudaMalloc, loading
+# a second ~26 MiB rocBLAS context -> +42 MiB permanent non-torch VRAM for bitwise-identical output).
+_TORCH_HGEMM = os.environ.get("EXL3_TORCH_HGEMM", "1") != "0"
 _MRF_HETERO = os.environ.get("EXL3_MRF_HETERO", "1") != "0"
 _mr_counters: dict = {}
 
@@ -147,7 +151,11 @@ def exl3_linear(x: torch.Tensor, trellis: torch.Tensor, suh: torch.Tensor, svh: 
                 E.reconstruct(w, trellis, K, mcg, mul1)
             else:
                 E.reconstruct_slice(w, trellis, K, mcg, mul1, n0)
-            E.hgemm_recon(xh, w, y if (n0, n1) == (0, n) else y[:, n0:n1])
+            out_slice = y if (n0, n1) == (0, n) else y[:, n0:n1]
+            if _TORCH_HGEMM:
+                torch.mm(xh, w, out=out_slice)
+            else:
+                E.hgemm_recon(xh, w, out_slice)
         E.had_r_128(y, y, None, svh, 1.0)
     return y.view(*x.shape[:-1], n)
 

@@ -78,3 +78,45 @@ def test_hc_state_gates_the_up_mix_kernel_and_keeps_fused_down_opt_in():
     assert (w_down is not None) == hc_decode.FUSE_DOWN
     assert not hc_decode._state(_hc(up_shape=(8192, 128)))[0]        # up weight shape mismatch
     assert not hc_decode._state(_hc(two_stage=8))[0]                  # vLLM's own two-stage kernel in use
+
+
+def _deferred(monkeypatch, consumer=True):
+    """A deferred MoE combine on a CPU buffer; `launched` counts its launches."""
+    monkeypatch.setattr(moe_decode, "_pending", [None])
+    monkeypatch.setattr(moe_decode, "_consumer", [consumer])
+    monkeypatch.delenv(moe_decode.DEFER_ENV, raising=False)
+    out = torch.zeros(1, 2048, dtype=torch.float16)
+    launched = []
+    assert moe_decode._defer(out, {}, lambda: launched.append(1)) is out
+    return out, launched
+
+
+def test_moe_combine_deferred_only_with_a_consumer_installed(monkeypatch):
+    out, launched = _deferred(monkeypatch, consumer=False)
+    assert launched == [1] and moe_decode._pending[0] is None             # no HC consumer: combine runs now
+    out, launched = _deferred(monkeypatch)
+    assert launched == [] and moe_decode._pending[0][0] is out
+    monkeypatch.setenv(moe_decode.DEFER_ENV, "0")
+    launched2 = []
+    moe_decode._defer(out, {}, lambda: launched2.append(1))
+    assert launched == [1] and launched2 == [1]                             # =0: the old one flushed, new one runs
+
+
+def test_deferred_moe_combine_taken_by_its_consumer_only(monkeypatch):
+    out, launched = _deferred(monkeypatch)
+    assert moe_decode.take_pending(out.view(1, 2048)) is not None and launched == []   # the consumer runs it fused
+    assert moe_decode._pending[0] is None
+    out, launched = _deferred(monkeypatch)
+    assert moe_decode.take_pending(torch.zeros(1, 2048, dtype=torch.float16)) is None   # another tensor: flushed
+    assert launched == [1] and moe_decode._pending[0] is None
+    out, launched = _deferred(monkeypatch)
+    assert moe_decode.take_pending(out[:, :1024]) is None and launched == [1]           # same storage, other shape
+
+
+def test_deferred_moe_combine_flushed_before_another_block(monkeypatch):
+    out, launched = _deferred(monkeypatch)
+    moe_decode._defer(torch.zeros(1, 2048, dtype=torch.float16), {}, lambda: None)
+    assert launched == [1]                                                  # at most one combine pending
+    moe_decode.flush_pending()
+    moe_decode.flush_pending()
+    assert launched == [1] and moe_decode._pending[0] is None

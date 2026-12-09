@@ -405,9 +405,9 @@ except MTP; memory-round plugin defaults). "Peak" is the server's own VRAM (card
 Decode speeds in this table predate the [decode fusions](#decode-fusions) (2026-12-08), which made decode
 31-38% faster without MTP and 5-20% with it (`64k` 99 tok/s, `256k-host` 90.5, `mtp1-64k` 96, `mtp1-128k-host` 91).
 
-#### Vision + MTP-2 with host K/V (2026-12-09, the new default)
+#### Vision + MTP-2 with host K/V (2026-12-09; updated in [VRAM efficiency pass](#vram-efficiency-pass-2026-12-09-plugin-hooks-fp8-indexer-and-patch-0012))
 
-`vision-mtp2-128k-host` (default), `vision-mtp2-256k-host` and `mtp2-128k-host`: streamed GPU vision tower, MTP-2
+Before the VRAM efficiency pass below (which dropped `vision-mtp2-256k-host` to 14,290 MiB fdinfo / 180.6 tok/s and made it the new default), `vision-mtp2-128k-host`, `vision-mtp2-256k-host` and `mtp2-128k-host` were measured with streamed GPU vision tower, MTP-2
 (graphs for 1 and 3 tokens), HiSparse 2 GiB host K/V with prefix caching, `device_buffer_size` 6,153. Measured through
 the server (`experiments/0030-vllm-main/run_profile.sh` with `LONG=`, `IMAGE=1`, `BENCH=1` and one sampled request);
 peak = card peak minus desktop baseline, with the server processes' own fdinfo VRAM in brackets:
@@ -893,6 +893,111 @@ Patch numbering: 0008 (a streaming multi-row GEMV and expert deduplication for m
 What is left in a plain step (~1,000 kernels): the dense 6-bit GEMVs run at 330-525 GB/s in the model (lm_head,
 long enough to hide ramp-up and tail, at 618), the routed expert GEMVs at ~270 GB/s, and the hyper-connection
 mixing (fp16 down projections and the up-mix kernel) takes ~1.8 ms.
+
+## Fewer nodes per layer (2026-12-09: plugin fusions and patch 0011)
+
+A decode step is still a chain of dependent graph nodes, and each costs ~2.4 µs before it does any work. A GDN
+layer ran 17 kernels in an MTP-2 verify step. Four plugin changes and one fork patch remove nodes or shorten the
+ones left:
+
+| change | switch | what it does | per layer (graph replay) |
+|---|---|---|---|
+| `gdn_decode_fused.py` | `EXL3_GDN_DECODE_FUSE` | one Triton program per value head runs the conv1d state update, the gated delta-rule step (vLLM's packed decode kernel at one token, its fused MTP kernel in verify steps) and the gated RMSNorm | T=1 17.6 -> 12.2 µs, T=3 23.8 -> 19.7 (`in_proj_ba` included) |
+| the same kernel | `EXL3_GDN_DECODE_BA` | also computes `in_proj_ba` (a plain fp16 [64, 2048] GEMV): each program dots its head's b and a rows with the layer input | T=1 12.2 -> 9.4 µs, T=3 19.7 -> 17.0 |
+| `moe_decode.py` + `hc_decode.py` | `EXL3_MOE_DEFER_COMBINE` | the MoE block returns before its combine kernel; the next hyper-connection `combine_and_mix` runs the combine and `hc_combine_norm` as one kernel (any other consumer runs the combine first) | 5.9 -> 4.1 µs, bitwise |
+| `w8a16_linear.w8a16_rows_kernel` | `EXL3_W8A16_ROWS` | the hyper-connection down projection [272, 8192] int8 at 1-3 rows: one weight row per program over the whole K, no Split-K workspace or completion counters | M=1 8.0 -> 6.4 µs, M=3 8.2 -> 7.6 (80 calls per step) |
+| fork patch 0011 | | the EXL3 GEMVs that rotate their input into LDS start the first trellis group's loads before the rotation; a scheduling barrier keeps each prefetch group's loads where they are written; 2-3-bit tiles prefetch in groups of 8 | bitwise; plain +1.2% end to end |
+
+All are on by default; each `=0` restores the old path. The GDN kernel's last-arriving program of each key head
+(an atomic counter it resets) writes the shared q/k conv state, so no program waits on another. Its arithmetic
+follows vLLM's kernels step for step (fp16 conv products summed in fp32, the same fp16 rounding between steps, the
+spec path's per-token state stores and accepted-token offsets); conv state is bitwise, outputs differ in the last
+bits from reduction order (`test_gdn_fuse.py`). The deferred combine matches `moe_combine_shared` +
+`hc_combine_norm` bitwise only with explicit `tl.fma` in the original order: on the 2-D tile the compiler contracted
+the multiply-adds differently (`test_moe_hc_defer.py`). Patch 0011 changes only the one-row kernels and the
+multi-row dense GEMV: in the multi-token MoE kernels it measured 0.4-0.7 µs slower per launch, so they keep the
+0010 code (dedup MoE bitwise and at main's speed, `bench_dedup.py`; 11 dense shapes bitwise, `bench_gemv.py`).
+
+End to end (offline 32k, `--bench-decode 512`, interleaved rounds, each change against the build before it):
+
+| change | plain tok/s | MTP-2 tok/s |
+|---|---|---|
+| GDN decode fused | 131.1 -> 133.3 | 180.9 -> 187.8 |
+| + MoE combine deferred | 133.3 -> 135.5 | 187.8 -> 187.3 (acceptance 2.13 -> 2.09) |
+| + HC down rows kernel | 133.5 -> 135.9 | 189.5 -> 193.0 |
+| + `in_proj_ba` folded in | 135.7 -> 136.8 | 193.2 -> 191.9 tok/s, steps/s +1.2% (acceptance 2.20 -> 2.16) |
+| + patch 0011 (vs 0001-0010) | 136.0 -> 137.6 | 192.9 -> 193.7 |
+
+MTP-2 speed tracks acceptance, which moves ±0.03 between identical runs (prefill of the prompt is not bitwise
+reproducible run to run); steps per second is the cleaner measure there.
+
+Quality (`kv_kl.py`, teacher-forced KL against the fp16-KV reference, Octave `k3v4`, 17,205 positions):
+
+| state | mean KL | top-1 |
+|---|---:|---:|
+| before | 0.13075 | 91.03% |
+| + GDN fused, combine deferred | 0.13104 | 91.05% |
+| + HC down rows kernel | 0.13235 | 91.07% |
+| + `in_proj_ba` folded in | 0.13126 | 90.99% |
+
+Per probe, the rows kernel moved KL by 0.0032 on average (23 up, 13 down), the GDN kernel by 0.0034: the size of any
+last-bit perturbation. With the combine deferred, every short probe's logprobs are bitwise those without it; the
+long probe's 6.9k-token prefill differs between two runs of the same configuration.
+
+Tried and dropped: the routing kernel (`moe_route_dedup`, ~7 µs at three tokens) at 1-8 warps and as a
+token-parallel top-k over a [T, 256] tile (7.8 µs): its time is not in the reductions. Still open: Octave's
+`sparse_wmma` costs 29-39 µs per attention layer even at ~100 tokens of context (every split walks its unused index
+slots, and exact-window rows are re-rotated per tile), ~0.3-0.4 ms per step in vLLM's kernel; an MTP step also runs
+~85 eager GPU operations outside the graphs (30 metadata copies, Model Runner V2 input preparation and rejection
+sampling); `hc_up_mix` (6.4-6.9 µs at one row) is at the floor for streaming its 2 MiB in one graph node.
+
+## VRAM efficiency pass (2026-12-09: plugin hooks, FP8 indexer, and patch 0012)
+
+On Qwen4-35B-A3B, every **64 MiB** of VRAM reclaimed equals one full routed MoE layer upgraded from `2/2/3` to `3/3/3`
+bits (or additional desktop / context headroom on a 16 GB card). A full-stack VRAM reclamation pass targeted every
+avoidable allocation both inside and outside PyTorch's caching allocator, with zero quality regression and a `=0` kill
+switch on every hook:
+
+| change | switch | VRAM saved | notes |
+|---|---|---:|---|
+| Elide unused Octave `_wtab`/`_stab` shadow tables under HiSparse (`octave.py`, `hisparse_qsa.py`) | `EXL3_HISPARSE_DROP_WTAB` | **-50 MiB** (1 seq) / **-99 MiB** (2 seq) | HiSparse uses its own logical-position exact ring; also removes 11 `window_store` launches/step |
+| Slim HiSparse `_ExactRing` (`hisparse_qsa.py`) | `EXL3_HISPARSE_SLIM_RING` | **-37 MiB** | `11 × 2048` (`44.2 MiB`) -> `11 × 128` persistent (`2.84 MiB`) + 1 shared `2048`-entry prefill scratch (`4.0 MiB`) |
+| Shrink EXL3 recon scratch width (`ops.py`) | `EXL3_RECON_SLICE_N=8192` | **-36 MiB** | `17408 -> 8192` columns |
+| Shared graph-capture stream (`vram_opt.py`) | `EXL3_SHARED_CAPTURE_STREAM` | **-10 to -50 MiB** | avoids extra per-capture streams and duplicate hipBLASLt handles |
+| Host-constructed streamed vision tower (`vision_stream.py`) | `EXL3_VISION_STREAM_HOST_INIT` | **~15–25 MiB** steady-state | eliminates the 843 MiB GPU load spike and caching-allocator segment holes |
+| 64-split RDNA4 Triton top-k/top-p sampler & HiSparse int32 sort (`topk_topp_rdna4.py`) | `EXL3_ROCM_TRITON_TOPK_TOPP`, `EXL3_HISPARSE_TRITON_SORT` | **-37 to -64 MiB** non-torch | avoids loading `torch.sort` GPU code objects; `112.8 µs` at `B=3, V=248k` (faster than `torch.sort`: `0.41 s` vs `0.51 s` on sampled requests); 15/15 GPU tests pass |
+| Packed FP8 QSA compressed indexer (`indexer_kv_dtype="fp8"` in `serve-qwen4.sh`) | `--attention-config` | **-52 to -64 MiB** @ 128k, **-120 to -128 MiB** @ 256k | vLLM HMA doubles indexer packing (`2,176 -> 4,352` tok/block); allows full `131,072` / `262,144` contexts in `548` / `600 MiB` GPU KV pools |
+| PyTorch `hipBLASLt` prefill GEMMs (`ops.py`, `moe_ops.py`) | `EXL3_TORCH_HGEMM` | **-42 MiB** permanent non-torch | replaces `hgemm_recon`/`hgemm_batched` with `torch.mm`/`torch.bmm`, eliminating a second `rocBLAS` context (`-26 MiB`) and `DevCtx::get_ws` (`-16 MiB`); 0.0 max diff, identical prefill speed |
+| Shared MoE prefill `Wbuf` (`moe_ops.py`) | `EXL3_MOE_SHARE_WBUF` | **-32 MiB** prefill peak | reuses `ops._wbuf` (32 MiB) instead of variable-sized per-step `Wbuf` allocations |
+| Slim serving extension (`0012-slim-serving-vram.patch`) | `EXL3_SLIM_SERVING=1` (build-time) | **-24 MiB** permanent non-torch | omits 52 unused cooperative GEMM / quantizer TUs (`70M -> 51M` `.so`, `120 -> 68` TUs) and shrinks `DevCtx` locks/workspace (`-18 MiB` fatbin + `-6 MiB` locks); keeps all `K=1..8` and codebooks |
+
+**HiSparse HMA register-spill fix in `gdn_decode_fused.py`:** Under HiSparse HMA, Mamba page padding (+2.26%) made
+`conv_state.stride(0)` and `ssm.stride(0)` non-multiples of 16 elements, causing Triton to drop `tt.divisibility = 16`,
+scalarize `128 × 128` fp32 `ssm` loads, and spill **976 B/thread** (`vgpr_count = 256`). Under `serve-qwen4.sh`'s
+`HSA_SCRATCH_SINGLE_LIMIT=33554432`, that triggered dynamic scratch alloc/free across all 30 GDN layers every decode
+step (`167.8 -> 104.2 tok/s`, `+35 MiB` VRAM). Passing alignment-divided strides (`cs_s0 // cs_align`,
+`ssm_s0 // ssm_align`) and multiplying by `CS_ALIGN`/`SSM_ALIGN` (`tl.int64`) inside the kernel eliminated the spill
+completely (`976 -> 0 B/thread`, `256 -> 224` VGPRs), raising `vision-mtp2-*` median served decode from `166.5–167.6`
+to **`180.2–180.6 tok/s`** (`212 tok/s` code). Also zeroed padded rows (`if n_act < num_tokens: core[n_act:].zero_()`)
+and fixed `plugin.py`'s false-positive `0 spare blocks` warning on HiSparse HMA.
+
+**FP8 QSA indexer KL check (`kv_kl.py --indexer-kv-dtype fp8`, `kl_score_hs_fp8idx.log`):** Across 7 long probes
+(`11k–28k` tokens, 3,359 scored positions) with HiSparse + Octave `k3v4` + slim exact ring, mean KL was **`0.05977`**
+(top-1 **`93.54%`**), an average per-probe delta of **`+0.0005`** against fp16 indexer (3 probes lower, 4 higher by
+`0.001–0.003`, within run-to-run prefill noise), with `proc_fdinfo_vram_peak_mib = 13,456 MiB` and only `75 MiB`
+caching-allocator overhead (`12,813` allocated / `12,888` reserved).
+
+**End-to-end server verification (`serve-qwen4.sh` unmodified via `run_profile.sh`, `IMAGE=1 BENCH=1`, 128k / 258k
+needle + 2 cached follow-ups + 640×480 image + sampled top-k/top-p + `bench_client.py`):**
+
+| profile | before -> after context | KV pool | before -> after `fdinfo` peak | server peak | before -> after served decode | needle + follow-ups | log |
+|---|---:|---:|---:|---:|---|---|---|
+| `vision-mtp2-128k-host` | 130,048 -> **131,072** (`1.22×`) | 600 -> **548 MiB** | 14,543 -> **14,176 MiB** (**-367 MiB**) | 14,410 MiB | 166.5 -> **180.2 tok/s** (212.1 code) | 128k `5/5` (84.5 s), follow-ups 2.2 / 1.6 s | `final_vm2_128k` |
+| `vision-mtp2-256k-host` *(new default)* | 259,072 -> **262,144** (`1.17×`) | 720 -> **600 MiB** | 14,759 -> **14,290 MiB** (**-469 MiB**) | 14,448 MiB | 167.6 -> **180.6 tok/s** (212.2 code) | 258k `5/5` (181.0 s), follow-ups 2.0 / 1.8 s | `final_vm2_256k` |
+
+Because `vision-mtp2-256k-host` now peaks `253 MiB` lower in `fdinfo` (`154 MiB` lower in `server_own`) than the
+previous 128k default while serving the full 262,144-token context with `1,450 MiB` of desktop headroom (`1,610 MiB`
+against `fdinfo`), `serve-qwen4.sh` now defaults to `vision-mtp2-256k-host`.
 
 ## Open issues
 

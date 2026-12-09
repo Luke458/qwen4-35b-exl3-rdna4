@@ -23,6 +23,8 @@ import functools
 import logging
 import os
 
+import torch
+
 logger = logging.getLogger("vllm.exl3rocm")
 
 
@@ -58,6 +60,39 @@ def _install_no_exact() -> None:
     logger.warning("exl3rocm: EXL3_OCTAVE_EXACT=0: Octave sparse decode without exact recent/sink rows")
 
 
+def _hisparse_drop_wtab(vllm_config) -> bool:
+    """True when HiSparse + Octave exact ring will replace vLLM's slot-tagged _wtab/_stab shadow tables."""
+    return (
+        os.environ.get("EXL3_HISPARSE_DROP_WTAB", "1") != "0"
+        and os.environ.get("EXL3_HISPARSE_QSA", "1") != "0"
+        and os.environ.get("EXL3_HISPARSE_EXACT", "1") != "0"
+        and getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
+    )
+
+
+def restore_shadow_tables(impl, vllm_config) -> None:
+    """Restore slot-tagged _wtab/_stab shadow tables on an Octave QSA impl if they were elided at construction."""
+    if getattr(impl, "octave_fmt", None) is None:
+        return
+    wtab = getattr(impl, "_wtab", None)
+    if isinstance(wtab, torch.Tensor) and wtab.shape[0] > 0:
+        return
+    window, sinks = table_sizes(vllm_config.scheduler_config.max_num_seqs)
+    device = wtab.device if isinstance(wtab, torch.Tensor) else torch.device("cuda", torch.accelerator.current_device_index())
+    dtype = vllm_config.model_config.dtype
+    row = (impl.num_kv_heads, 2 * impl.head_size)
+
+    def _alloc(entries: int):
+        return (
+            torch.zeros((entries, *row), dtype=dtype, device=device),
+            torch.full((entries,), -1, dtype=torch.int32, device=device),
+            torch.zeros(entries, dtype=torch.int32, device=device),
+        )
+
+    impl._wtab, impl._wtags, impl._wlocks = _alloc(window)
+    impl._stab, impl._stags, impl._slocks = _alloc(sinks)
+
+
 def install() -> None:
     if os.environ.get("EXL3_OCTAVE_EXACT", "1") == "0":
         try:
@@ -81,12 +116,19 @@ def install() -> None:
     def __init__(self, *args, **kwargs):
         from vllm.config import get_current_vllm_config
 
-        seqs = get_current_vllm_config().scheduler_config.max_num_seqs
-        window, sinks = table_sizes(seqs)
-        if (window, sinks) != (qsa._OCTAVE_WINDOW_ENTRIES, qsa._OCTAVE_SINK_ENTRIES):
-            logger.info("exl3rocm: Octave exact-window tables %d + %d entries per layer (upstream 16384 + 2048) "
-                        "for max_num_seqs=%d", window, sinks, seqs)
-            qsa._OCTAVE_WINDOW_ENTRIES, qsa._OCTAVE_SINK_ENTRIES = window, sinks
+        cfg = get_current_vllm_config()
+        if _hisparse_drop_wtab(cfg):
+            if (qsa._OCTAVE_WINDOW_ENTRIES, qsa._OCTAVE_SINK_ENTRIES) != (0, 0):
+                logger.info("exl3rocm: HiSparse exact ring active: eliding unused Octave slot-tagged shadow tables "
+                            "(EXL3_HISPARSE_DROP_WTAB=0 to keep them)")
+                qsa._OCTAVE_WINDOW_ENTRIES, qsa._OCTAVE_SINK_ENTRIES = 0, 0
+        else:
+            seqs = cfg.scheduler_config.max_num_seqs
+            window, sinks = table_sizes(seqs)
+            if (window, sinks) != (qsa._OCTAVE_WINDOW_ENTRIES, qsa._OCTAVE_SINK_ENTRIES):
+                logger.info("exl3rocm: Octave exact-window tables %d + %d entries per layer (upstream 16384 + 2048) "
+                            "for max_num_seqs=%d", window, sinks, seqs)
+                qsa._OCTAVE_WINDOW_ENTRIES, qsa._OCTAVE_SINK_ENTRIES = window, sinks
         orig(self, *args, **kwargs)
 
     __init__._exl3_octave = True

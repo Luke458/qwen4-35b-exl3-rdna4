@@ -26,11 +26,13 @@ done
   && sed -i 's/-std=c++17/-std=c++20/g' "$WORK/src/setup.py" && echo "setup.py: -std=c++20 (torch >= 2.14)"
 (cd "$WORK/src" && find exllamav3/exllamav3_ext setup.py -type f | sort | xargs sha256sum | sha256sum) \
   | tee "$OUT/source_tree.sha256"
-# source tree of the tested native build (2026-12-08: fork pin, patches 0001-0010, C++20, torch 2.14)
-TESTED=17ac6262b20289fcded04752b2be5d8ffc703e72bd8129fcee60160b20280882
+# source tree of the tested native build (2026-12-09: fork pin, patches 0001-0012, C++20, torch 2.14)
+TESTED=2abd49e2c9ccf168d5453920e5f2da59d63c1bb3fb2ffda8f7453f45308b6bb3
 grep -q "^$TESTED " "$OUT/source_tree.sha256" && echo "source tree matches the tested build" \
   || echo "WARNING: source tree differs from the tested build ($TESTED)"
 "$PY" -c "import torch; print('torch', torch.__version__, 'hip', torch.version.hip)" | tee "$OUT/torch.txt"
-(cd "$WORK/src" && EXL3_BACKEND=rocm PYTORCH_ROCM_ARCH=gfx1201 MAX_JOBS="${MAX_JOBS:-12}" \
-  "$PY" setup.py build_ext -b "$OUT")
+# EXL3_SLIM_SERVING=1 (default): omits unused cooperative GEMM, fused MoE, quantizer, and graph-GEMV fatbin
+# kernels and trims DevCtx locks/workspace (-24 MiB permanent non-torch VRAM, ~2x faster build; =0 for full build).
+(cd "$WORK/src" && EXL3_BACKEND=rocm EXL3_SLIM_SERVING="${EXL3_SLIM_SERVING:-1}" PYTORCH_ROCM_ARCH=gfx1201 \
+  MAX_JOBS="${MAX_JOBS:-12}" "$PY" setup.py build_ext -b "$OUT")
 sha256sum "$OUT"/exllamav3_ext*.so | tee "$OUT/binary.sha256"

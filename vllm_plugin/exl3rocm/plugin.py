@@ -1397,6 +1397,13 @@ def _install_kv_headroom_check():
 
             if not any(isinstance(spec(g), MambaSpec) for g in groups):
                 return
+            if getattr(vllm_config.attention_config, "hisparse_config", None) is not None:
+                # HiSparse HMA splits host-source and shared GPU pools across 40+ groups, so summing
+                # per-group max_allocated_blocks double-counts against GPU num_blocks; use vLLM's
+                # group-aware concurrency computed in orig().
+                conc = float(getattr(vllm_config.cache_config, "kv_cache_max_concurrency", 0.0) or 0.0)
+                if conc >= 1.0:
+                    return
             on_main = all(hasattr(g, "max_allocated_blocks_per_request") for g in groups)
             if on_main:
                 # main: the scheduler's own count (attention cdiv(len, block) + per mamba group 2 + spec
@@ -1569,6 +1576,8 @@ def register():
     qsa_indexer_fused.install()  # Qwen4 QSA indexer prepare + output-gate Triton fusions for Octave KV
     from . import gdn_spec_decode
     gdn_spec_decode.install()  # Qwen4 GDN spec-decode: enable ROCm Triton fused post-conv MTP for fp16
+    from . import gdn_decode_fused
+    gdn_decode_fused.install()  # Qwen4 GDN decode: conv + recurrent + gated norm in one launch
     from . import gemma_norm
     gemma_norm.install()  # GemmaRMSNorm without residual: one Triton kernel instead of the native fallback
     _install_cached_memory_trim()
@@ -1579,6 +1588,8 @@ def register():
     _install_qwen4_drafter_hooks()
     from . import dflash
     dflash.install()  # Qwen4 DFlash2 drafter taps (EXL3_DFLASH_TAPS)
+    from . import vram_opt
+    vram_opt.install()  # Shared capture stream + RDNA4 Triton top-k/top-p sampler & HiSparse sort
     _install_qwen4_processor_fallback()
     if os.environ.get("EXL3_KV_EMU_INT4") or os.environ.get("EXL3_KV_STATS") or os.environ.get("EXL3_KV_SAMPLES"):
         _install_kv_int4_emulation(os.environ.get("EXL3_KV_EMU_INT4", ""))

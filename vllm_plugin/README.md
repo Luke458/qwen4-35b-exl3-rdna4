@@ -24,20 +24,23 @@ Status: experimental. Tested with two checkpoints on one GPU: Mia-AiLab's Qwen4-
 | path | what |
 |---|---|
 | `exl3rocm/plugin.py` | `exl3` quantization config, per-checkpoint-tensor ("group") linear method, fp8 / host embedding methods, EXL3 FusedMoE method, vLLM patches |
-| `exl3rocm/ops.py` | opaque torch custom ops over the compiled kernel extension (incl. `EXL3_MRF_MAX=16`, `EXL3_MRF_HETERO=1`, `EXL3_GEMV_GROUPS=1`) |
-| `exl3rocm/moe_ops.py` | routed-expert compute for EXL3 MoE layers (graph-safe GEMV + deduplicated multi-token `exl3_mgemv_dedup` + single-block `moe_route_dedup`, batched reconstruct for prefill) |
-| `exl3rocm/moe_decode.py` | whole-block Qwen4 MoE fast path (`EXL3_MOE_DECODE=1`): `0009` 1-token shared+routed fusion (`EXL3_MOE_SHARED_FUSED=1`) and `0008` `T=2..8` fused shared+dedup-routed MoE (`EXL3_MOE_DEDUP_SHARED=1`) |
-| `exl3rocm/w8a16_linear.py` | single-kernel Triton WMMA + completion-counter Split-K W8A16 group-128 INT8 linear (`torch.ops.exl3rocm.w8a16_g128_linear`) |
-| `exl3rocm/hc_decode.py` | fused hyper-connection `hc_up_mix` (per-row INT8 `EXL3_HC_UP_INT8=1`) and W8A16 G128 `hc_down` (`EXL3_HC_DOWN_INT8=1`) |
+| `exl3rocm/ops.py` | opaque torch custom ops over the compiled kernel extension (incl. `EXL3_MRF_MAX=16`, `EXL3_MRF_HETERO=1`, `EXL3_GEMV_GROUPS=1`, `EXL3_RECON_SLICE_N=8192`, `EXL3_TORCH_HGEMM=1`) |
+| `exl3rocm/moe_ops.py` | routed-expert compute for EXL3 MoE layers (graph-safe GEMV + deduplicated multi-token `exl3_mgemv_dedup` + single-block `moe_route_dedup`, batched reconstruct for prefill with `EXL3_TORCH_HGEMM=1` + `EXL3_MOE_SHARE_WBUF=1`) |
+| `exl3rocm/moe_decode.py` | whole-block Qwen4 MoE fast path (`EXL3_MOE_DECODE=1`, `EXL3_MOE_DEFER_COMBINE=1`): `0009` 1-token shared+routed fusion (`EXL3_MOE_SHARED_FUSED=1`) and `0008` `T=2..8` fused shared+dedup-routed MoE (`EXL3_MOE_DEDUP_SHARED=1`) |
+| `exl3rocm/w8a16_linear.py` | single-kernel Triton WMMA + completion-counter Split-K W8A16 group-128 INT8 linear and `M=1..3` `w8a16_rows_kernel` (`EXL3_W8A16_ROWS=1`) |
+| `exl3rocm/hc_decode.py` | fused hyper-connection `hc_up_mix` (per-row INT8 `EXL3_HC_UP_INT8=1`), deferred MoE combine + `hc_combine_norm`, and W8A16 G128 `hc_down` (`EXL3_HC_DOWN_INT8=1`) |
+| `exl3rocm/gdn_decode_fused.py` | single-launch Triton GDN decode (`EXL3_GDN_DECODE_FUSE=1`, `EXL3_GDN_DECODE_BA=1`): `in_proj_ba` + conv1d + delta-rule + gated RMSNorm with alignment-preserved HMA strides (0-byte spill) |
 | `exl3rocm/gdn_spec_decode.py` | enables ROCm Triton `fused_gdn_decode_post_conv_mtp_triton` for FP16 speculative verification (`EXL3_GDN_SPEC_FUSE=1`) |
 | `exl3rocm/qsa_indexer_fused.py` | fused QSA indexer Q/K RMSNorm + MRoPE + compression + ring write (`EXL3_QSA_INDEXER_FUSE=1`) and `mul_sigmoid` output gate (`EXL3_QSA_GATE_FUSE=1`) |
+| `exl3rocm/vram_opt.py` | shared CUDA/HIP graph-capture stream (`EXL3_SHARED_CAPTURE_STREAM=1`) and top-k/top-p/sort installer |
+| `exl3rocm/topk_topp_rdna4.py` | 64-split RDNA4 Triton top-k/top-p sampler (`EXL3_ROCM_TRITON_TOPK_TOPP=1`) and HiSparse int32 sort (`EXL3_HISPARSE_TRITON_SORT=1`), eliminating `torch.sort` GPU code objects |
 | `exl3rocm/qwen4.py` | EXL3 dequantization of Qwen4's hyper-connection weights into dense/INT8 tensors while loading |
 | `exl3rocm/qwen4_ngram.py` | Qwen4's 38 GiB PLE n-gram table served from the checkpoint files through the page cache (ROCm) |
-| `exl3rocm/octave.py` | Octave KV exact-window tables sized by `max_num_seqs` |
+| `exl3rocm/octave.py` | Octave KV exact-window tables sized by `max_num_seqs` (elided under HiSparse via `EXL3_HISPARSE_DROP_WTAB=1`) |
 | `exl3rocm/vision_cpu.py` | `EXL3_VISION_CPU=1`: the Qwen3-VL vision tower on the CPU in fp32 (the `vision-64k` / `vision-128k` profiles) |
 | `exl3rocm/dflash.py` | DFlash2 drafter support for Qwen4 (target taps, shared EXL3 head, fp16 residual scaling, host codebooks, W8A16 G128 INT8 `EXL3_DFLASH_INT8=1`, draft-vocab `compute_candidates` `EXL3_DFLASH_DRAFT_VOCAB=1`, zero-clone taps `EXL3_DFLASH_ZERO_CLONE=1`) |
-| `exl3rocm/vision_stream.py` | `EXL3_VISION_STREAM=1`: the vision tower on the GPU with its weights in pinned host memory, copied in block by block per image (the `vision-256k-host` and `vision-mtp2-*` profiles); the startup encoder pass already runs streamed |
-| `exl3rocm/hisparse_qsa.py` | Qwen4 QSA main K/V in pinned host RAM through vLLM's HiSparse on the AMD/Octave path (the `*-host` profiles, with or without MTP); shared prefill staging, chunked resident gather, allocator trim, exact-ring reset on request admission (prefix caching); env: `EXL3_HISPARSE_EXACT=0` (no exact ring), `EXL3_HISPARSE_TRIM_MIB`, `EXL3_HISPARSE_PERSISTENT_STAGING=0`, `EXL3_HISPARSE_MEMLOG=N` (memory log) |
+| `exl3rocm/vision_stream.py` | `EXL3_VISION_STREAM=1`: the vision tower on the GPU with its weights constructed and loaded directly in pinned host memory (`EXL3_VISION_STREAM_HOST_INIT=1`), streamed in block by block per image |
+| `exl3rocm/hisparse_qsa.py` | Qwen4 QSA main K/V in pinned host RAM through vLLM's HiSparse on the AMD/Octave path (the `*-host` profiles, with or without MTP); slim `128`-row per-layer + shared `2048`-row prefill exact ring (`EXL3_HISPARSE_SLIM_RING=1`), shared prefill staging, chunked resident gather, allocator trim, exact-ring reset on request admission (prefix caching); env: `EXL3_HISPARSE_EXACT=0`, `EXL3_HISPARSE_SLIM_RING=0`, `EXL3_HISPARSE_TRIM_MIB`, `EXL3_HISPARSE_PERSISTENT_STAGING=0`, `EXL3_HISPARSE_MEMLOG=N` |
 | `exl3rocm/octave_exact.py`, `exl3rocm/csrc/octave_exact/` | Octave sparse attention with exact recent/sink rows keyed by logical position (for HiSparse's hot and staged rows): vLLM's `geometry.hip` patched at build time, JIT-built on first use into `~/.cache/exl3rocm` |
 | `exl3rocm/kv_dequant.py` | Triton gather + dequantize of 8-bit and 4-bit KV blocks for prefill attention |
 | `exl3rocm/kv_int4.py` | 4-bit KV cache (`int4_per_token_head`): cache write, decode / MTP-verify attention, prefill |
@@ -55,7 +58,7 @@ Status: experimental. Tested with two checkpoints on one GPU: Mia-AiLab's Qwen4-
 | `tools/longctx_bench.py`, `tools/concurrency_bench.py` | long-prompt prefill/decode, concurrent streams |
 | `tools/mem_probe.sh` | start a profile, report KV capacity and peak VRAM under stress |
 | `tools/calib_kv_means.py` | recompute `kv_means.pt` (run inside the image) |
-| `patches/exl3-fork/` | kernel patches `0001`–`0010` on the pinned fork (decode GEMV, multi-row verify GEMV, graph-safe fused Hadamards, lane-0 reduction fix, RDNA4 issue-rate pipelining, streaming hetero MRF + fused shared/dedup multi-token MoE, 1-token shared MoE, mixed-width grouped GEMV) |
+| `patches/exl3-fork/` | kernel patches `0001`–`0012` on the pinned fork (decode GEMV, multi-row verify GEMV, graph-safe fused Hadamards, lane-0 reduction fix, RDNA4 issue-rate pipelining, streaming hetero MRF + fused shared/dedup multi-token MoE, 1-token shared MoE, mixed-width grouped GEMV, rotation-overlap prefetch, slim serving VRAM build) |
 | `patches/vllm-0.28.0-rdna4/` | legacy: vLLM 0.28 GDN metadata patch, mounted over the image by `run_exl3_server.sh` (main has the fix) |
 | `tests/xcheck_ext.py` | bitwise cross-check of two extension builds |
 | `tests/sweep_op.py` | fault-isolation sweep of the op over every checkpoint shape |
@@ -82,27 +85,27 @@ is installed editable) and `EXL3_EXT_DIR` (default `~/models/exl3ext-main`), kee
 container at start and forwards every `EXL3_*` environment variable. `tests/xcheck_ext.py` compares two extension
 builds bit for bit.
 
-## Qwen4-35B-A3B on vLLM main (measured 2026-12-08)
+## Qwen4-35B-A3B on vLLM main (measured 2026-12-08/09)
 
 Profiles, flags and measurements are in `../serve-qwen4.sh`, [`docs/BANDWIDTH_OPTIMIZATION_PLAN.md`](../docs/BANDWIDTH_OPTIMIZATION_PLAN.md), and [`docs/QWEN4.md`](../docs/QWEN4.md#16-gb-profiles).
 Common flags: `--max-num-seqs 1 --max-num-batched-tokens 1024 --tokenizer-mode hf
 --reasoning-parser qwen4 --enable-auto-tool-choice --tool-call-parser qwen4`, with `VLLM_USE_BREAKABLE_CUDAGRAPH=1`,
 `EXL3_EXPANDABLE_SEGMENTS=0`, `EXL3_HC_EXL3=0`, `HSA_SCRATCH_SINGLE_LIMIT=33554432`, `HIPBLASLT_WORKSPACE_SIZE=4096`
-(torch's hipBLASLt workspace per GEMM stream: 4 MiB instead of 76) and `EXL3_QSA_LOGITS_MIB=32`. All but the host profiles add `--no-enable-prefix-caching`. Text profiles add `--language-model-only` and `EXL3_TEXT_ONLY=1`.
-"Peak" is the server's own VRAM (card peak minus desktop baseline); desktop headroom is `15,900 MiB − peak`.
+(torch's hipBLASLt workspace per GEMM stream: 4 MiB instead of 76) and `EXL3_QSA_LOGITS_MIB=32`. All `*-host` profiles enable prefix caching and `"indexer_kv_dtype":"fp8"`; non-host profiles pass `--no-enable-prefix-caching`. Text profiles add `--language-model-only` and `EXL3_TEXT_ONLY=1`.
+"Peak" is the server's own VRAM (card peak minus desktop baseline; exact process `fdinfo` in brackets where measured); desktop headroom is `15,900 MiB − peak`.
 
-| profile | KV flags | spec / mode flags | peak | decode (`--bench-mtp 512`) |
+| profile | KV flags | spec / mode flags | peak (fdinfo) | decode |
 |---|---|---|---:|---|
-| `vision-mtp2-128k-host` (default) | `octave_k3v4`, `130048`, `629145600` | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6153, streamed vision tower | 14,610 MiB | **166.5 tok/s** served (median, `bench_client.py`) |
-| `vision-mtp2-256k-host` | `octave_k3v4`, `259072`, `754974720` | as above | 14,850 MiB | **167.6 tok/s** served |
-| `mtp2-128k-host` | `octave_k3v4`, `130048`, `629145600` | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6153 | 14,610 MiB | 155.8 tok/s served |
-| `256k-host` | `octave_k3v4`, `262144`, `566231040` | `--enable-prefix-caching`, HiSparse 2 GiB host, `[1]` | ~14,430 MiB | **129.3 tok/s** (short) |
-| `mtp3-64k` | `octave_k3v4`, `65536`, `629145600` | MTP-3, `[1,4]` | 14,861 MiB | **208.7 tok/s** (255 code / 269 math) |
-| `mtp2-64k` | `octave_k3v4`, `65536`, `629145600` | MTP-2, `[1,3]` | 14,860 MiB | **208.1 tok/s** (239 code / 245 math) |
-| `dflash2-16k` | `octave_k3v4`, `16384`, `680000000` | DFlash2 `N=5` INT8, `[1,6]` | 14,645 MiB | **198.7 tok/s** (**276 code / 298 math**) |
-| `dflash2-n7-16k` | `octave_k3v4`, `16384`, `870000000` | DFlash2 `N=7` INT8, `[1,8]` | 14,857 MiB | **174.1 tok/s** (260 code / 288 math) |
-| `mtp4-32k` | `octave_k3v4`, `32768`, `680000000` | MTP-4, `[1,5]` | 14,948 MiB | **199.8 tok/s** (246 code / 256 math) |
-| `64k` | `octave_k3v4`, `65536`, `503316480` | plain GPU-only, `[1]` | ~14,270 MiB | **129.3 tok/s** |
+| `vision-mtp2-256k-host` (default) | `octave_k3v4`, `262144`, `629145600` (`fp8` idx) | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6153, streamed vision | 14,450 MiB (**14,290**) | **180.6 tok/s** served (212 code, `bench_client.py`) |
+| `vision-mtp2-128k-host` | `octave_k3v4`, `131072`, `574619648` (`fp8` idx) | as above | 14,410 MiB (**14,176**) | **180.2 tok/s** served (212 code) |
+| `mtp2-128k-host` | `octave_k3v4`, `131072`, `574619648` (`fp8` idx) | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6153 | ~14,410 MiB | ~180 tok/s served (text-only) |
+| `256k-host` | `octave_k3v4`, `262144`, `566231040` (`fp8` idx) | `--enable-prefix-caching`, HiSparse 2 GiB host, `[1]` | ~14,430 MiB | **129.3 tok/s** (short) |
+| `mtp3-64k` | `octave_k3v4`, `65536`, `629145600` | MTP-3, `[1,4]` | 14,861 MiB | **208.7 tok/s** offline (255 code / 269 math) |
+| `mtp2-64k` | `octave_k3v4`, `65536`, `629145600` | MTP-2, `[1,3]` | 14,860 MiB | **208.1 tok/s** offline (239 code / 245 math) |
+| `dflash2-16k` | `octave_k3v4`, `16384`, `680000000` | DFlash2 `N=5` INT8, `[1,6]` | 14,645 MiB | **198.7 tok/s** offline (**276 code / 298 math**) |
+| `dflash2-n7-16k` | `octave_k3v4`, `16384`, `870000000` | DFlash2 `N=7` INT8, `[1,8]` | 14,857 MiB | **174.1 tok/s** offline (260 code / 288 math) |
+| `mtp4-32k` | `octave_k3v4`, `32768`, `680000000` | MTP-4, `[1,5]` | 14,948 MiB | **199.8 tok/s** offline (246 code / 256 math) |
+| `64k` | `octave_k3v4`, `65536`, `503316480` | plain GPU-only, `[1]` | ~14,270 MiB | **137.6 tok/s** offline |
 | `fp8-48k` | `fp8`, `49152`, `704643072` | plain GPU-only, `[1]` | ~14,385 MiB | 8-bit KV alternative |
 
 HiSparse with MTP: the residency resolver needs `4 * (2 * (rows * 2,051 + 1) + 3 * ceil(ring / 32) + 7) + 2 * ring`
@@ -147,11 +150,22 @@ Qwen4 switches (defaults in parentheses):
   the sizes directly;
 - `EXL3_WARMUP_LOGPROBS` (0): vLLM's sampler warmup without logprobs, so `torch.topk`'s code objects (26 MiB) only
   load if a request asks for logprobs; 1 restores vLLM's warmup;
+- VRAM efficiency switches (all `1` by default unless noted; `=0` restores the previous path; details in `docs/QWEN4.md`):
+  - `EXL3_HISPARSE_DROP_WTAB` (1): elide unused Octave slot-tagged `_wtab`/`_stab` shadow tables when HiSparse's exact ring is active (`-50 MiB` at 1 seq / `-99 MiB` at 2 seq, `-11` kernels/step);
+  - `EXL3_HISPARSE_SLIM_RING` (1): shrink per-layer persistent HiSparse exact rings to 128 recent + 4 sink rows (`2.84 MiB` total) plus one shared 2,048-row prefill scratch ring (`4.0 MiB`, total `6.84` vs `44.2 MiB`, `-37 MiB`);
+  - `EXL3_RECON_SLICE_N` (`8192`): EXL3 dense reconstruction scratch width (`-36 MiB` vs `17408`);
+  - `EXL3_SHARED_CAPTURE_STREAM` (1): share one CUDA/HIP graph-capture stream across target and speculator (avoids extra capture streams and hipBLASLt handles);
+  - `EXL3_VISION_STREAM_HOST_INIT` (1): construct and load streamed vision tower weights directly in pinned host memory (eliminates the 843 MiB GPU load spike and caching-allocator holes);
+  - `EXL3_ROCM_TRITON_TOPK_TOPP` (1) & `EXL3_HISPARSE_TRITON_SORT` (1): 64-split RDNA4 Triton top-k/top-p sampler (`112.8 µs` at `B=3, V=248k`) and HiSparse int32 sort, preventing `torch.sort` GPU code objects from loading (`-37 to -64 MiB` non-torch VRAM);
+  - `EXL3_TORCH_HGEMM` (1): use PyTorch `torch.mm` / `torch.bmm` (`hipBLASLt`) instead of `exllamav3_ext`'s `hgemm_recon` / `hgemm_batched` for prefill dense/MoE GEMMs (`-42 MiB` permanent non-torch VRAM by avoiding a second rocBLAS context and `DevCtx::get_ws`, 0.0 max diff);
+  - `EXL3_MOE_SHARE_WBUF` (1): reuse `ops._wbuf` (32 MiB) for large-M MoE prefill weight reconstruction instead of separate variable-sized `Wbuf` allocations (`-32 MiB` prefill peak/fragmentation);
+  - `EXL3_SLIM_SERVING` (1, build-time in `tools/build_ext_native.sh`): patch `0012` omits 52 unused cooperative GEMM/quantizer TUs and shrinks `DevCtx` lock/workspace allocations (`-24 MiB` permanent non-torch VRAM, `70M -> 51M` `.so`, 2× faster build);
 - `EXL3_TRIM_CACHED_MB` (0, off): release allocator-cached memory above this many MiB after a step. Off by default
   because after each `empty_cache` later prefill steps leave ~4 MiB more VRAM outside torch (docs/QWEN4.md);
-- decode fusions, all on by default (`=0` restores vLLM's path; measurements in docs/QWEN4.md, "Decode fusions"):
-  `EXL3_MOE_DECODE` (Qwen4 MoE layer at up to 8 tokens: routing + routed experts + gated shared-expert add in 4
-  kernels besides the GEMVs; `EXL3_MOE_FUSED_COMBINE` covers the combine kernel of the plain MoE path too),
+- decode fusions, all on by default (`=0` restores vLLM's path; measurements in docs/QWEN4.md, "Decode fusions" & "Fewer nodes per layer"):
+  `EXL3_GDN_DECODE_FUSE` + `EXL3_GDN_DECODE_BA` (single-launch Triton GDN conv1d + delta-rule + gated RMSNorm + `in_proj_ba` with alignment-preserved HMA strides),
+  `EXL3_MOE_DECODE` + `EXL3_MOE_DEFER_COMBINE` (Qwen4 MoE layer at up to 8 tokens, deferring combine into `hc_combine_norm`; `EXL3_MOE_FUSED_COMBINE` covers the plain MoE path too),
+  `EXL3_W8A16_ROWS` (`M=1..3` row-parallel W8A16 kernel for `hc_down`),
   `EXL3_GEMMA_NORM` (GemmaRMSNorm without residual as one Triton kernel), `EXL3_FUSED_QK_NORM` (vLLM's fused q/k
   norm + RoPE + gate kernel, which vLLM enables only on CUDA), `EXL3_HC_DECODE` (hyper-connection SiLU + up GEMM +
   gate-mix in one kernel at up to `EXL3_HC_DECODE_MAX_TOKENS`=8 tokens; `EXL3_HC_FUSE_DOWN=1` also fuses the
@@ -188,6 +202,15 @@ per MoE layer instead of 8, bitwise equal (`EXL3_MOE_SHARED_FUSED=0` switches it
 (`0010-gemv-groups.patch`) adds `exl3_gemv_groups`: `ops.py` runs a one-token module of several matrices with mixed
 widths (GDN in_proj_qkv + in_proj_z, attention q + k + v) in one launch, bitwise equal (`EXL3_GEMV_GROUPS=0`).
 Together 102 -> 115.5 tok/s plain offline. An extension without them still works.
+
+Patch 0011 (`0011-gemv-rotation-overlap.patch`) overlaps the first trellis group's memory loads with the fused LDS
+input Hadamard rotation and groups 2–3-bit tile prefetches in sets of 8 (`+1.2%` plain decode offline, bitwise equal).
+
+Patch 0012 (`0012-slim-serving-vram.patch`, enabled by default via `EXL3_SLIM_SERVING=1` in `tools/build_ext_native.sh`)
+omits 52 unused cooperative GEMM / quantizer translation units (`comp_units_rdna/` and `exl3_gemv_graph_dot_kernel*`)
+and shrinks `DevCtx` lock/workspace allocations (`MAX_TILES_C` `1M -> 128k`, `WORKSPACE_SIZE` `16 -> 4 MiB`), retaining
+100% generality across all `K=1..8` and codebooks (`base`/`mcg`/`mul1`) while cutting permanent non-torch VRAM by
+**24 MiB** (`67 -> 43 MiB`, `-18 MiB` fatbin + `-6 MiB` locks) and doubling extension build speed (`120 -> 68` TUs).
 
 The kernel extension must include `patches/exl3-fork/0004-block-reduce-broadcast-lane0.patch`: without it the
 gated shared-expert merge is wrong on AMD and MoE outputs are 20-40% off (see `docs/QWEN4.md`, finding 1).

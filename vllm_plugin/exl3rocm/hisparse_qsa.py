@@ -150,6 +150,49 @@ class _ExactRing:
     def nbytes(self) -> int:
         return self.flat.numel() * self.flat.element_size() + self.flat_tags.numel() * 4
 
+    def seed_prefill(self, dst: "_ExactRing") -> None:
+        """Copy this compact persistent ring's live recent + sink entries into a wider shared prefill ring `dst`.
+
+        Stream-ordered GPU ops, zero host sync. Every valid recent entry lands at `tag & (dst.recent - 1)` so
+        a chunk of up to `dst.recent - 63` tokens can write into `dst` without colliding with prior-chunk tail
+        positions `[P - 63, P - 1]`."""
+        dst.flat_tags.fill_(-1)
+        dst.data[:, dst.recent:].copy_(self.data[:, self.recent:])
+        dst.tags[:, dst.recent:].copy_(self.tags[:, self.recent:])
+        src_tags = self.tags[:, :self.recent]
+        ok = src_tags >= 0
+        dst_slot = torch.where(ok, src_tags.long() & (dst.recent - 1), 0)
+        row_off = torch.arange(self.rows, device=src_tags.device, dtype=torch.long)[:, None] * dst.entries
+        flat_dst = torch.where(ok, row_off + dst_slot, dst.dump).reshape(-1)
+        dst.flat.index_copy_(0, flat_dst, self.data[:, :self.recent].reshape(-1, *self.data.shape[2:]))
+        dst.flat_tags.index_copy_(0, flat_dst, torch.where(ok, src_tags, -1).reshape(-1))
+
+    def store_chunked(self, key, value, positions, token_to_req, state_rows, num_write: int) -> None:
+        """Write `num_write` tokens into this ring in chronological slices of at most `self.recent` tokens so
+        no two parallel blocks within a launch collide on `pos & (self.recent - 1)`. Leaves the exact last
+        `self.recent` positions and all sinks `< 4` of every request in the chunk."""
+        step = self.recent
+        for start in range(0, num_write, step):
+            end = min(num_write, start + step)
+            n = end - start
+            self.store(
+                key[start:end],
+                value[start:end],
+                positions[start:end],
+                token_to_req[start:end],
+                state_rows,
+                n,
+                n,
+            )
+
+    def write_chunked(self, key: torch.Tensor, value: torch.Tensor, positions: torch.Tensor, rows: torch.Tensor) -> None:
+        """CPU/reference equivalent of `store_chunked`."""
+        n = key.shape[0]
+        step = self.recent
+        for start in range(0, n, step):
+            end = min(n, start + step)
+            self.write(key[start:end], value[start:end], positions[start:end], rows[start:end])
+
     def write(self, key: torch.Tensor, value: torch.Tensor, positions: torch.Tensor, rows: torch.Tensor) -> None:
         n = key.shape[0]
         if n == 0:
@@ -169,7 +212,7 @@ class _ExactRing:
 
 
 def _attend(layer, query, cache4d, block_table, q_to_req, indices, positions, out, *, q_rows=None,
-            logical=None) -> None:
+            logical=None, ring_override=None) -> None:
     """Octave sparse attention of `query` rows over `indices` (logical positions through `block_table`).
 
     With the layer's exact ring and `q_rows`, exact recent/sink rows come from the ring (by logical position:
@@ -181,7 +224,7 @@ def _attend(layer, query, cache4d, block_table, q_to_req, indices, positions, ou
         return
     signs = impl._octave_sign_bits(query.device)
     mid_o, splits, fp32_out = impl._octave_buffers(n, query.device)
-    ring = getattr(layer, "_exl3_ring", None)
+    ring = ring_override if ring_override is not None else getattr(layer, "_exl3_ring", None)
     if ring is not None and q_rows is not None and positions is not None:
         hip = impl._octave_rdna4
         fp32_out, mid_o = hip._buffers(query, splits, fp32_out, mid_o, 1024)
@@ -311,20 +354,46 @@ def run_qsa_hisparse(layer, hidden_states, positions, query, key, value, output,
     if main_outputs is not None:
         raise RuntimeError("exl3rocm HiSparse QSA: the fused QSA prepare is not supported")
     impl = layer.impl
-    impl.do_kv_cache_update(
-        layer,
-        key,
-        value,
-        _kv_view(layer, resident_rows),
-        slot_mapping,
-        positions=indexer_metadata.logical_positions,
-    )
-    cache.finish_kv_update()
     ring = getattr(layer, "_exl3_ring", None)
+    if ring is not None and impl._octave_rdna4 is not None and impl.octave_fmt is not None:
+        # Exact rows come exclusively from `_ExactRing`; skip writing unused slot-tagged `_wtab/_stab`.
+        n_upd = slot_mapping.shape[0]
+        if n_upd > 0:
+            impl._octave_positions = indexer_metadata.logical_positions[:n_upd].to(torch.int32)
+            signs = impl._octave_sign_bits(key.device)
+            impl._octave_rdna4.store(
+                key[:n_upd],
+                value[:n_upd],
+                _kv_view(layer, resident_rows),
+                slot_mapping,
+                signs,
+                impl.kv_cache_dtype,
+            )
+    else:
+        impl.do_kv_cache_update(
+            layer,
+            key,
+            value,
+            _kv_view(layer, resident_rows),
+            slot_mapping,
+            positions=indexer_metadata.logical_positions,
+        )
+    cache.finish_kv_update()
     q_rows = None
+    active_ring = ring
+    prefill_ring = None
     if ring is not None and num_tokens:
-        q_rows = ring.store(key, value, indexer_metadata.logical_positions, indexer_metadata.token_to_req,
-                            cache.runtime.request_state_indices, num_tokens, num_rows)
+        # Slim ring (recent=128) covers decode & small batches directly (graph-safe); larger eager prefill
+        # chunks temporarily expand into a single shared 2048-row prefill ring across all QSA layers (-37 MiB).
+        if num_write_exceeds_ring := (num_rows > ring.recent - 63):
+            prefill_ring = _get_prefill_ring(ring, max(num_rows, getattr(layer, "_exl3_ring_prefill_tokens", num_rows)))
+            ring.seed_prefill(prefill_ring)
+            active_ring = prefill_ring
+        q_rows = active_ring.store(key, value, indexer_metadata.logical_positions, indexer_metadata.token_to_req,
+                                   cache.runtime.request_state_indices, num_tokens, num_rows)
+        if num_write_exceeds_ring and num_rows > 0:
+            ring.store_chunked(key, value, indexer_metadata.logical_positions, indexer_metadata.token_to_req,
+                               cache.runtime.request_state_indices, num_rows)
 
     debug = (_DEBUG["left"] > 0 and not torch.cuda.is_current_stream_capturing()
              and (os.environ.get("EXL3_HISPARSE_DEBUG_LAYER") is None
@@ -353,7 +422,7 @@ def run_qsa_hisparse(layer, hidden_states, positions, query, key, value, output,
         # the graph-safe physical (hot) path; a Python branch on per-step residency would be frozen at capture.
         state_rows = cache.runtime.request_state_indices[token_to_req.long()]
         _attend(layer, query, _kv_view(layer, cache.view.cache), cache.block_table, state_rows, selected,
-                q_positions, out, q_rows=q_rows)
+                q_positions, out, q_rows=q_rows, ring_override=active_ring)
         if debug:
             _dbg("resident attention done")
         return
@@ -375,8 +444,9 @@ def run_qsa_hisparse(layer, hidden_states, positions, query, key, value, output,
         table, zeros = _IDENTITY.get(cache4d.shape[0], num_decode, query.device)
         # hot rows are not the written slots: exact rows only through the ring (by logical position)
         _attend(layer, query[:num_decode], cache4d, table, zeros, _hot_indices(physical, hot),
-                q_positions[:num_decode] if ring is not None else None, out[:num_decode],
-                q_rows=None if q_rows is None else q_rows[:num_decode], logical=logical)
+                q_positions[:num_decode] if active_ring is not None else None, out[:num_decode],
+                q_rows=None if q_rows is None else q_rows[:num_decode], logical=logical,
+                ring_override=active_ring)
         if debug:
             _dbg("decode attention done")
     if num_decode < num_tokens:
@@ -386,10 +456,27 @@ def run_qsa_hisparse(layer, hidden_states, positions, query, key, value, output,
         if debug:
             _dbg("staged %s rows, table %s", tuple(staged.shape), tuple(table.shape))
         _attend(layer, query[num_decode:], _kv_view(layer, staged), table, req_ids, selected[num_decode:],
-                q_positions[num_decode:] if ring is not None else None, out[num_decode:],
-                q_rows=None if q_rows is None else q_rows[num_decode:])
+                q_positions[num_decode:] if active_ring is not None else None, out[num_decode:],
+                q_rows=None if q_rows is None else q_rows[num_decode:], ring_override=active_ring)
         if debug:
             _dbg("prefill attention done")
+
+
+_PREFILL_RINGS: dict[tuple, "_ExactRing"] = {}
+
+
+def _get_prefill_ring(ring: "_ExactRing", step_tokens: int) -> "_ExactRing":
+    """One shared wide exact ring across all QSA layers for eager prefill chunks (> 65 tokens)."""
+    need = 1 << max(6, (step_tokens + 63 - 1).bit_length())
+    key = (ring.flat.device, ring.rows, ring.data.shape[2], ring.data.shape[3] // 2, ring.flat.dtype)
+    pr = _PREFILL_RINGS.get(key)
+    if pr is None or pr.recent < need:
+        pr = _PREFILL_RINGS[key] = _ExactRing(
+            ring.rows, step_tokens, ring.data.shape[2], ring.data.shape[3] // 2, ring.flat.dtype, ring.flat.device
+        )
+        logger.info_once("exl3rocm: HiSparse shared prefill exact ring %d recent + %d sink rows x %d requests "
+                         "(%.1f MiB shared across all QSA layers)", pr.recent, pr.SINKS, pr.rows, pr.nbytes() / 2**20)
+    return pr
 
 
 def _make_ring(layer, vllm_config) -> "_ExactRing | None":
@@ -406,10 +493,17 @@ def _make_ring(layer, vllm_config) -> "_ExactRing | None":
                             "exact rows (about 40%% more KL vs FP16)", e)
         return None
     sched = vllm_config.scheduler_config
-    ring = _ExactRing(int(sched.max_num_seqs), int(sched.max_num_batched_tokens), layer.num_kv_heads,
+    max_batched = int(sched.max_num_batched_tokens)
+    slim = os.environ.get("EXL3_HISPARSE_SLIM_RING", "1") != "0" and max_batched > 64
+    step_tokens = 64 if slim else max_batched
+    ring = _ExactRing(int(sched.max_num_seqs), step_tokens, layer.num_kv_heads,
                       layer.head_dim, vllm_config.model_config.dtype, layer.topk_indices_buffer.device)
+    layer._exl3_ring_prefill_tokens = max_batched
+    if slim:
+        _get_prefill_ring(ring, max_batched)
     logger.info_once("exl3rocm: HiSparse Octave exact ring %d recent + %d sink rows x %d requests "
-                     "(%.1f MiB per layer)", ring.recent, ring.SINKS, ring.rows, ring.nbytes() / 2**20)
+                     "(%.2f MiB per layer%s)", ring.recent, ring.SINKS, ring.rows, ring.nbytes() / 2**20,
+                     "; shared prefill ring" if slim else "")
     _RINGS.append(ring)
     _install_ring_admission()
     return ring
@@ -609,6 +703,9 @@ def install() -> None:
         self.index_group = group
         self.hisparse_cache = group.cache(0)
         self._exl3_ring = _make_ring(self, vllm_config)
+        if self._exl3_ring is None:
+            from . import octave
+            octave.restore_shadow_tables(self.impl, vllm_config)
         if os.environ.get("EXL3_HISPARSE_PERSISTENT_STAGING", "1") != "0":
             _STAGING["max_rows"] = int(vllm_config.model_config.max_model_len)
             _install_persistent_staging()

@@ -1,0 +1,362 @@
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_groups_rdna.hip b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_groups_rdna.hip
+index 7aa1241..9e74cf4 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_groups_rdna.hip
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_groups_rdna.hip
+@@ -73,11 +73,14 @@ void exl3_gemv_groups_kernel(const Exl3GemvGroupsArgs p, const bool lds_core)
+     half* my_sh_b = sh_b_dq + warp_id * 16 * SH_STRIDE;
+     uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+ 
+-    exl3_had_in_batched(p.A, sh_a, suh, p.size_k / 128, p.size_k, warp_id, WARPS, lane);
+-    __syncthreads();
+-
++    // patch 0011: the rotation runs while the first trellis group is in flight
++    auto rot = [&]()
++    {
++        exl3_had_in_batched(p.A, sh_a, suh, p.size_k / 128, p.size_k, warp_id, WARPS, lane);
++        __syncthreads();
++    };
+     float accum = exl3_gemv_dot_tile_splitk<bits, cb, WARPS, true>
+-        (sh_a, B, p.size_k, n_tiles, tile_n, warp_id, lane, my_sh_b, my_sh_b_quant, sh_red, lds_core);
++        (sh_a, B, p.size_k, n_tiles, tile_n, warp_id, lane, my_sh_b, my_sh_b_quant, sh_red, lds_core, rot);
+ 
+     if (warp_id == 0 && lane < 16)
+         C[tile_n * 16 + lane] = __float2half(accum);
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_kernel_rdna.hip.h b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_kernel_rdna.hip.h
+index 5bdbdde..70ae986 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_kernel_rdna.hip.h
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_kernel_rdna.hip.h
+@@ -324,7 +324,20 @@ __device__ __forceinline__ float exl3_gemv_dot_tile
+ // exl3_gemv_lds_core() -- EXL3_GEMV_LDS=1 pins the LDS core). All 32 lanes
+ // must enter (the reduction shuffles use the full warp).
+ 
+-template <int bits, int cb, bool A_LDS = false>
++// patch 0011: the prefetch cores take a `pre` hook, run exactly once right after the first trellis group's loads are
++// issued (before any read of A). Kernels that rotate their input into LDS pass the rotation (+ __syncthreads) as the
++// hook, so the first DRAM round trip overlaps the rotation instead of following it; a warp with an empty k range must
++// then call the rotation itself. Exl3NoPre (the default) keeps the old order.
++struct Exl3NoPre { __device__ __forceinline__ void operator()() const {} };
++
++// patch 0011: tiles per prefetch group. Low-bit tiles are small (64-96 B), so groups of 4 leave too few bytes in
++// flight per wave; 8 measured 18-27% faster on 2/3-bit expert GEMVs (one-row core, gfx1201), 4 stays best at 5+ bits.
++template <int bits>
++__host__ __device__ constexpr int exl3_gemv_prefetch_tiles() { return bits <= 3 ? 8 : 4; }
++
++// SB = false and UPF = 4 give the pre-0011 code (the multi-token mgemv / dedup kernels, where 0011 measured slower).
++template <int bits, int cb, bool A_LDS = false, int UPF = exl3_gemv_prefetch_tiles<bits>(), typename PRE = Exl3NoPre,
++          bool SB = true>
+ __device__ __forceinline__ float exl3_gemv_dot_tile_direct
+ (
+     const half* __restrict__ A,        // rotated input, [size_k] (in LDS when A_LDS)
+@@ -333,7 +346,8 @@ __device__ __forceinline__ float exl3_gemv_dot_tile_direct
+     const int tile_n,                  // this warp's N-tile
+     const int lane,
+     int kb_begin,                      // k16-tile range for THIS warp
+-    const int kb_end
++    const int kb_end,
++    PRE pre = PRE {}
+ )
+ {
+     constexpr int tile_elements = 16 * bits;
+@@ -367,7 +381,7 @@ __device__ __forceinline__ float exl3_gemv_dot_tile_direct
+     // dead code and is removed), Exl3WordSeq replays the recorded words in the same order. Two buffers ping-pong.
+     // Same fdot2 chain in the same order, so bitwise the same.
+     {
+-        constexpr int U = 4;
++        constexpr int U = UPF;                       // tiles per prefetch group (two groups ping-pong)
+         constexpr int MAXW = 8;                      // words one dq_dispatch call loads per lane (<= 8 for any bits)
+         constexpr int NA = A_LDS ? 0 : 2;            // A words per tile when A is in global memory (prefetched too)
+         constexpr int SLOT = MAXW + NA;
+@@ -390,6 +404,9 @@ __device__ __forceinline__ float exl3_gemv_dot_tile_direct
+                     dst[u * SLOT + MAXW + 1] = __builtin_amdgcn_raw_buffer_load_b32(a_rsrc, a_lane89, k_tile * 32u, 0);
+                 }
+             }
++            // patch 0011: keep the group's loads where they are written. Without it the scheduler sinks them to the
++            // group's first use (lower register pressure), which leaves about one group in flight per wave.
++            if constexpr (SB) __builtin_amdgcn_sched_barrier(0);
+         };
+ 
+         auto compute_group = [&](int k0, const uint32_t* src)
+@@ -423,6 +440,7 @@ __device__ __forceinline__ float exl3_gemv_dot_tile_direct
+         };
+ 
+         if (groups > 0) load_group(kb_begin, wa);
++        pre();
+         int g = 0;
+         for (; g + 2 <= groups; g += 2)
+         {
+@@ -435,6 +453,8 @@ __device__ __forceinline__ float exl3_gemv_dot_tile_direct
+         if (g < groups) compute_group(kb_begin + g * U, wa);
+         kb_begin += groups * U;                      // the remainder (< U tiles) runs below
+     }
++#else
++    pre();
+ #endif
+ 
+     #pragma unroll 4
+@@ -581,7 +601,7 @@ static inline size_t exl3_gemv_smem_bytes_splitk(int warps_per_block, bool lds_c
+            (size_t) warps_per_block * 16 * sizeof(float);
+ }
+ 
+-template <int bits, int cb, int WARPS_PER_BLOCK, bool A_LDS = false>
++template <int bits, int cb, int WARPS_PER_BLOCK, bool A_LDS = false, typename PRE = Exl3NoPre>
+ __device__ __forceinline__ float exl3_gemv_dot_tile_splitk
+ (
+     const half* __restrict__ A,
+@@ -594,7 +614,8 @@ __device__ __forceinline__ float exl3_gemv_dot_tile_splitk
+     half* my_sh_b,
+     uint16_t* my_sh_b_quant,
+     float* sh_red,                     // WARPS_PER_BLOCK * 16 floats
+-    const bool lds_core
++    const bool lds_core,
++    PRE pre = PRE {}                   // patch 0011: the input rotation, run once by every warp (see exl3_gemv_dot_tile_direct)
+ )
+ {
+     const int num_k_tiles = size_k / 16;
+@@ -603,17 +624,21 @@ __device__ __forceinline__ float exl3_gemv_dot_tile_splitk
+     const int kb1 = kb0 + chunk < num_k_tiles ? kb0 + chunk : num_k_tiles;
+ 
+     float accum = 0.0f;
+-    if (kb0 < kb1)
+-        accum = lds_core
+-            ? exl3_gemv_dot_tile<bits, cb>
+-              (
+-                  A, B, size_k, n_tiles, tile_n, lane, my_sh_b, my_sh_b_quant,
+-                  kb0, kb1
+-              )
+-            : exl3_gemv_dot_tile_direct<bits, cb, A_LDS>
+-              (
+-                  A, B, n_tiles, tile_n, lane, kb0, kb1
+-              );
++    if (kb0 < kb1 && !lds_core)
++        accum = exl3_gemv_dot_tile_direct<bits, cb, A_LDS, exl3_gemv_prefetch_tiles<bits>(), PRE>
++                (
++                    A, B, n_tiles, tile_n, lane, kb0, kb1, pre
++                );
++    else
++    {
++        pre();
++        if (kb0 < kb1)
++            accum = exl3_gemv_dot_tile<bits, cb>
++                    (
++                        A, B, size_k, n_tiles, tile_n, lane, my_sh_b, my_sh_b_quant,
++                        kb0, kb1
++                    );
++    }
+ 
+     if (lane < 16) sh_red[warp_id * 16 + lane] = accum;
+     __syncthreads();
+@@ -861,19 +886,29 @@ void exl3_gemv_dot_had_kernel_splitk
+     uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+ 
+     const half* A_dot = A;
++    float accum;
+     if constexpr (HAD_IN)
+     {
+         half* sh_a = (half*) (sh_red + WARPS_PER_BLOCK * 16);     // 16-byte aligned: smem_bytes_splitk % 16 == 0
+-        exl3_had_in_batched(A, sh_a, suh, size_k / 128, size_k, warp_id, WARPS_PER_BLOCK, threadIdx.x & 31);
+-        __syncthreads();
+         A_dot = sh_a;
++        // patch 0011: the rotation runs while the first trellis group is in flight
++        auto rot = [&]()
++        {
++            exl3_had_in_batched(A, sh_a, suh, size_k / 128, size_k, warp_id, WARPS_PER_BLOCK, threadIdx.x & 31);
++            __syncthreads();
++        };
++        accum = exl3_gemv_dot_tile_splitk<bits, cb, WARPS_PER_BLOCK, HAD_IN>
++        (
++            A_dot, B, size_k, n_tiles, tile_n, warp_id, lane,
++            my_sh_b, my_sh_b_quant, sh_red, lds_core, rot
++        );
+     }
+-
+-    float accum = exl3_gemv_dot_tile_splitk<bits, cb, WARPS_PER_BLOCK, HAD_IN>
+-    (
+-        A_dot, B, size_k, n_tiles, tile_n, warp_id, lane,
+-        my_sh_b, my_sh_b_quant, sh_red, lds_core
+-    );
++    else
++        accum = exl3_gemv_dot_tile_splitk<bits, cb, WARPS_PER_BLOCK, HAD_IN>
++        (
++            A_dot, B, size_k, n_tiles, tile_n, warp_id, lane,
++            my_sh_b, my_sh_b_quant, sh_red, lds_core
++        );
+ 
+     if (warp_id == 0 && lane < 16)
+     {
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_mr_rdna.hip b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_mr_rdna.hip
+index f0ec394..99bb37d 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_mr_rdna.hip
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_mr_rdna.hip
+@@ -493,6 +493,7 @@ __device__ __forceinline__ void exl3_gemv_dot_chunk_mr_lds
+                 FragB f0, f1;
+                 dq_dispatch<bits, cb>(Exl3WordRec { b, dst + u * NW, &c }, lane << 3, f0, f1);
+             }
++            __builtin_amdgcn_sched_barrier(0);  // patch 0011: keep the group's loads early (see exl3_gemv_dot_tile_direct)
+         };
+ 
+         auto compute_group = [&](int lk0, const uint32_t* src)
+@@ -579,7 +580,7 @@ __device__ __forceinline__ void exl3_gemv_mr_warp_reduce
+     }
+ }
+ 
+-template <int bits, int cb, int MR>
++template <int bits, int cb, int MR, typename PRE = Exl3NoPre>
+ __device__ __forceinline__ void exl3_gemv_dot_tile_direct_mr_lds
+ (
+     const half* __restrict__ A,        // rotated input rows in LDS, [m][size_k]
+@@ -591,7 +592,8 @@ __device__ __forceinline__ void exl3_gemv_dot_tile_direct_mr_lds
+     const int kb_end,
+     const int m,
+     const int size_k,
+-    float (&out)[MR]
++    float (&out)[MR],
++    PRE pre = PRE {}                   // patch 0011: run once after the first group's loads (see exl3_gemv_dot_tile_direct)
+ )
+ {
+     constexpr int tile_elements = 16 * bits;
+@@ -622,6 +624,7 @@ __device__ __forceinline__ void exl3_gemv_dot_tile_direct_mr_lds
+                 FragB f0, f1;
+                 dq_dispatch<bits, cb>(Exl3WordRec { b, dst + u * NW, &c }, lane << 3, f0, f1);
+             }
++            __builtin_amdgcn_sched_barrier(0);  // patch 0011: keep the group's loads early (see exl3_gemv_dot_tile_direct)
+         };
+ 
+         auto compute_group = [&](int k0, const uint32_t* src)
+@@ -648,6 +651,7 @@ __device__ __forceinline__ void exl3_gemv_dot_tile_direct_mr_lds
+         };
+ 
+         if (groups > 0) load_group(kb_begin, wa);
++        pre();
+         int g = 0;
+         for (; g + 2 <= groups; g += 2)
+         {
+@@ -660,6 +664,8 @@ __device__ __forceinline__ void exl3_gemv_dot_tile_direct_mr_lds
+         if (g < groups) compute_group(kb_begin + g * U, wa);
+         kb_begin += groups * U;
+     }
++#else
++    pre();
+ #endif
+ 
+     #pragma unroll 2
+@@ -820,9 +826,13 @@ void exl3_gemv_mr_fused_kernel
+         // Overlap sh_a with sh_red (used only after all warps finish reading sh_a) so LDS stays minimal.
+         half* sh_a = (half*) exl3_mrf_smem;
+ 
+-        // 1. input rotation, as exl3_gemv_mr_had_in_kernel (batched loads, patch 0007)
+-        exl3_had_in_batched(A_in, sh_a, suh, m * num_chunks, size_k, warp_id, WARPS, lane);
+-        __syncthreads();
++        // 1. input rotation, as exl3_gemv_mr_had_in_kernel (batched loads, patch 0007); patch 0011: run by the dot
++        //    core once this warp's first trellis group is in flight
++        auto rot = [&]()
++        {
++            exl3_had_in_batched(A_in, sh_a, suh, m * num_chunks, size_k, warp_id, WARPS, lane);
++            __syncthreads();
++        };
+ 
+         // 2. dot: the split-K form (one tile per block, warps share k) or the whole-k form (one tile per warp)
+         if constexpr (SPLITK)
+@@ -835,7 +845,9 @@ void exl3_gemv_mr_fused_kernel
+             #pragma unroll
+             for (int r = 0; r < MR; ++r) acc[r] = 0.0f;
+             if (kb0 < kb1)
+-                exl3_gemv_dot_tile_direct_mr_lds<bits, cb, MR>(sh_a, B, n_tiles, tile_n, lane, kb0, kb1, m, size_k, acc);
++                exl3_gemv_dot_tile_direct_mr_lds<bits, cb, MR>(sh_a, B, n_tiles, tile_n, lane, kb0, kb1, m, size_k, acc, rot);
++            else
++                rot();
+             // All warps done reading overlapped sh_a before writing sh_red
+             __syncthreads();
+             if (lane < 16)
+@@ -859,10 +871,12 @@ void exl3_gemv_mr_fused_kernel
+         else
+         {
+             const int tile_n = local_bx * WARPS + warp_id;
+-            if (tile_n < n_tiles)
++            if (tile_n >= n_tiles)
++                rot();
++            else
+             {
+                 float acc[MR];
+-                exl3_gemv_dot_tile_direct_mr_lds<bits, cb, MR>(sh_a, B, n_tiles, tile_n, lane, 0, num_k_tiles, m, size_k, acc);
++                exl3_gemv_dot_tile_direct_mr_lds<bits, cb, MR>(sh_a, B, n_tiles, tile_n, lane, 0, num_k_tiles, m, size_k, acc, rot);
+                 if (lane < 16)
+                 {
+                     #pragma unroll
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip b/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip
+index 0589044..5b8d8fb 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip
+@@ -303,7 +303,7 @@ void exl3_mgemv_dot_kernel
+               A_j, B, size_k, n_tiles_j, tile_n, lane, my_sh_b, my_sh_b_quant,
+               0, size_k / 16
+           )
+-        : exl3_gemv_dot_tile_direct<bits, cb>
++        : exl3_gemv_dot_tile_direct<bits, cb, false, 4, Exl3NoPre, false>
+           (
+               A_j, B, n_tiles_j, tile_n, lane, 0, size_k / 16
+           );
+@@ -971,7 +971,7 @@ void exl3_mgemv_dedup_dot_kernel_splitk
+         const int slot0 = u_out_idx[u * T_stride] + slot_off;
+         float accum = 0.0f;
+         if (kb0 < kb1)
+-            accum = exl3_gemv_dot_tile_direct<bits, cb, false>(
++            accum = exl3_gemv_dot_tile_direct<bits, cb, false, 4, Exl3NoPre, false>(
+                 A_had + (int64_t) slot0 * size_k, B, n_tiles, tile_n, lane, kb0, kb1);
+         if (lane < 16) sh_red[warp_id * 16 + lane] = accum;
+         __syncthreads();
+@@ -1813,7 +1813,7 @@ void exl3_mgemv_dedup_shared_kernel(const Exl3MoeDedupSharedArgs p)
+ 
+         float accum = 0.0f;
+         if (kb0 < kb1)
+-            accum = exl3_gemv_dot_tile_direct<bits_r, cb, true>(sh_a, B, n_tiles, tile_n, lane, kb0, kb1);
++            accum = exl3_gemv_dot_tile_direct<bits_r, cb, true, 4, Exl3NoPre, false>(sh_a, B, n_tiles, tile_n, lane, kb0, kb1);
+         __syncthreads();
+         if (lane < 16) sh_red[warp_id * 16 + lane] = accum;
+         __syncthreads();
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_moe_fused_rdna.hip b/exllamav3/exllamav3_ext/rocm/quant/exl3_moe_fused_rdna.hip
+index b2b96b4..90c7c37 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_moe_fused_rdna.hip
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_moe_fused_rdna.hip
+@@ -173,26 +173,30 @@ void exl3_moe_shared_mgemv_kernel(const Exl3MoeSharedArgs p, const bool lds_core
+     uint16_t* my_sh_b_quant = sh_b_quant + warp_id * EXL3_GEMV_SH_QUANT_U16;
+ 
+     const int chunks = p.size_k / 128;
+-    if constexpr (ACT)
++    // patch 0011: the input rotation (with the SiLU-mul for down) runs while the first trellis group is in flight
++    auto rot = [&]()
+     {
+-        if (shared)
+-            exl3_moe_had_in_act<true>(p.A_s, p.A_s + p.size_k, sh_a, suh, chunks, p.size_k, warp_id, WARPS, lane,
+-                                      p.act_limit);
++        if constexpr (ACT)
++        {
++            if (shared)
++                exl3_moe_had_in_act<true>(p.A_s, p.A_s + p.size_k, sh_a, suh, chunks, p.size_k, warp_id, WARPS, lane,
++                                          p.act_limit);
++            else
++                exl3_moe_had_in_act<false>(p.A + (int64_t) r * p.size_k, p.A + (int64_t) (p.S_r + r) * p.size_k,
++                                           sh_a, suh, chunks, p.size_k, warp_id, WARPS, lane, p.act_limit);
++        }
+         else
+-            exl3_moe_had_in_act<false>(p.A + (int64_t) r * p.size_k, p.A + (int64_t) (p.S_r + r) * p.size_k,
+-                                       sh_a, suh, chunks, p.size_k, warp_id, WARPS, lane, p.act_limit);
+-    }
+-    else
+-        exl3_had_in_batched(p.A, sh_a, suh, chunks, p.size_k, warp_id, WARPS, lane);
+-    __syncthreads();
++            exl3_had_in_batched(p.A, sh_a, suh, chunks, p.size_k, warp_id, WARPS, lane);
++        __syncthreads();
++    };
+ 
+     float accum;
+     if (shared)
+         accum = exl3_gemv_dot_tile_splitk<bits_s, cb, WARPS, true>
+-            (sh_a, B, p.size_k, n_tiles, tile_n, warp_id, lane, my_sh_b, my_sh_b_quant, sh_red, lds_core);
++            (sh_a, B, p.size_k, n_tiles, tile_n, warp_id, lane, my_sh_b, my_sh_b_quant, sh_red, lds_core, rot);
+     else
+         accum = exl3_gemv_dot_tile_splitk<bits_r, cb, WARPS, true>
+-            (sh_a, B, p.size_k, n_tiles, tile_n, warp_id, lane, my_sh_b, my_sh_b_quant, sh_red, lds_core);
++            (sh_a, B, p.size_k, n_tiles, tile_n, warp_id, lane, my_sh_b, my_sh_b_quant, sh_red, lds_core, rot);
+ 
+     // output row and type of this slot
+     const bool out32 = !shared && C32_R;

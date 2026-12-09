@@ -430,11 +430,23 @@ def install():
         return hidden_states, up_mix(d, xn, w_up, self.hc_count, self.hc_lowrank), injection
 
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
+        from . import moe_decode
+        pend = moe_decode.take_pending(prev_block_output)  # a decode MoE block's combine, deferred to here
         ok, w_up, w_down = _state(self)
         if not ok or hidden_states.dim() != 2 or not 1 <= hidden_states.shape[0] <= MAX_TOKENS \
                 or hidden_states.dtype != torch.float16 or prev_block_output.stride(-1) != 1 \
                 or prev_injection.stride(-1) != 1:
+            if pend is not None:
+                pend[2]()
             return orig_cm(self, hidden_states, prev_block_output, prev_injection)
+        if pend is not None and w_down is None:
+            hidden_states, xn = moe_decode.moe_combine_hc_norm(pend, hidden_states, prev_injection,
+                                                               self.hc_norm.weight, self.config.rms_norm_eps,
+                                                               self.hc_count)
+            d, injection = _down(self, xn)
+            return hidden_states, up_mix(d, xn, w_up, self.hc_count, self.hc_lowrank), injection
+        if pend is not None:
+            pend[2]()
         if w_down is not None:
             hidden_states, xn, d = combine_norm_down(
                 hidden_states, prev_block_output, prev_injection, self.hc_norm.weight, w_down,
@@ -447,8 +459,18 @@ def install():
             d, injection = _down(self, xn)
         return hidden_states, up_mix(d, xn, w_up, self.hc_count, self.hc_lowrank), injection
 
+    orig_combine = cls.combine
+
+    def combine(self, hidden_states, block_output, injection):
+        from . import moe_decode
+        moe_decode.flush_pending()  # a deferred MoE combine writes block_output first
+        return orig_combine(self, hidden_states, block_output, injection)
+
     cls.__init__ = __init__
     cls.process_weights_after_loading = process_weights_after_loading
     cls.mix = mix
     cls.combine_and_mix = combine_and_mix
+    cls.combine = combine
+    from . import moe_decode
+    moe_decode._consumer[0] = True
     cls._exl3_hc_decode = True

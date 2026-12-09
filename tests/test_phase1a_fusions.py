@@ -436,3 +436,15 @@ def test_moe_dedup_shared_dispatch_and_kill_switch(monkeypatch):
     sf_old = moe_decode._SharedFused(ex, gu, dn, _ExtNoMR())
     assert sf_old.has_dedup_shared is False
     assert sf_old.can_mr(ex, 4) is False
+
+
+def test_w8a16_rows_kernel_only_for_the_few_row_hc_down_shape(monkeypatch):
+    w8a16 = importlib.import_module("vllm_plugin.exl3rocm.w8a16_linear")
+    monkeypatch.delenv(w8a16.ROWS_ENV, raising=False)
+    assert all(w8a16._use_rows(m, 272, 8192) for m in (1, 2, 3))      # Qwen4 HC down at plain / MTP-2 decode
+    assert not w8a16._use_rows(4, 272, 8192)                            # measured even at 4 rows, slower at 6+
+    assert not w8a16._use_rows(1, 2048, 2048)                           # DFlash2 drafter shapes keep WMMA
+    assert not w8a16._use_rows(1, 272, 6144)                            # 48 groups: tl.arange needs a power of 2
+    assert not w8a16._use_rows(1, 272, 16384)
+    monkeypatch.setenv(w8a16.ROWS_ENV, "0")
+    assert not w8a16._use_rows(1, 272, 8192)

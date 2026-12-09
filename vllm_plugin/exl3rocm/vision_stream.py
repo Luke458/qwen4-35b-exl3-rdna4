@@ -38,14 +38,23 @@ def _streamed_modules(tower):
     return mods
 
 
+def _quantized_vision(quant_config) -> bool:
+    """True when the checkpoint stores vision linears in EXL3 (cannot be built/loaded on CPU)."""
+    mods = getattr(quant_config, "modules", None)
+    return isinstance(mods, dict) and any(k.startswith("visual.") for k in mods)
+
+
 def _stream_module(mod, device) -> int:
     """Move `mod`'s parameters to pinned host memory and stream them in around each forward. Returns bytes."""
-    params = [p for p in mod.parameters() if p.device.type == device.type]
+    params = [p for p in mod.parameters() if p.device.type in (device.type, "cpu")]
     hosts = []
     nbytes = 0
     for p in params:
-        h = torch.empty(p.shape, dtype=p.dtype, device="cpu", pin_memory=True)
-        h.copy_(p.data)
+        if p.device.type == "cpu" and p.data.is_pinned():
+            h = p.data
+        else:
+            h = torch.empty(p.shape, dtype=p.dtype, device="cpu", pin_memory=True)
+            h.copy_(p.data)
         hosts.append(h)
         nbytes += h.numel() * h.element_size()
     for p, h in zip(params, hosts):
@@ -68,20 +77,32 @@ def _stream_module(mod, device) -> int:
     return nbytes
 
 
+def _move_buffers_to(mod, device) -> None:
+    for sub in mod.modules():
+        for k, buf in list(sub._buffers.items()):
+            if isinstance(buf, torch.Tensor) and buf.device != device:
+                sub._buffers[k] = buf.to(device)
+
+
 def _convert(tower) -> None:
     device = tower.patch_embed.proj.weight.device
     if device.type != "cuda":
         return
-    torch.cuda.synchronize()
+    had_gpu_weights = any(
+        p.device.type == "cuda" for m in _streamed_modules(tower) for p in m.parameters()
+    )
+    if had_gpu_weights:
+        torch.cuda.synchronize()
     moved = sum(_stream_module(m, device) for m in _streamed_modules(tower))
-    torch.cuda.synchronize()
-    torch.cuda.empty_cache()  # once, at startup: hand the freed weights' segments back for the KV cache
-    logger.info("exl3rocm: %s: %.0f MiB of vision weights moved to pinned host memory; streamed to the GPU "
-                "per block", ENV, moved / 2**20)
+    if had_gpu_weights:
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()  # once, at startup: hand the freed weights' segments back for the KV cache
+    logger.info("exl3rocm: %s: %.0f MiB of vision weights %s in pinned host memory; streamed to the GPU "
+                "per block", ENV, moved / 2**20, "moved to" if had_gpu_weights else "loaded directly")
 
 
 def install():
-    """Patch Qwen3_VisionTransformer.forward (no-op unless EXL3_VISION_STREAM=1)."""
+    """Patch Qwen3_VisionTransformer.__init__ and forward (no-op unless EXL3_VISION_STREAM=1)."""
     if not enabled():
         return
     try:
@@ -92,7 +113,32 @@ def install():
     cls = qwen3_vl.Qwen3_VisionTransformer
     if getattr(cls, "_exl3_vision_stream", False):
         return
+    orig_init = cls.__init__
     orig_forward = cls.forward
+
+    def __init__(self, *args, **kwargs):
+        host_init = (
+            os.environ.get("EXL3_VISION_STREAM_HOST_INIT", "1") != "0"
+            and torch.cuda.is_available()
+            and not _quantized_vision(kwargs.get("quant_config"))
+        )
+        if not host_init:
+            orig_init(self, *args, **kwargs)
+            return
+        dev = torch.get_default_device()
+        if dev.type != "cuda":
+            orig_init(self, *args, **kwargs)
+            return
+        # Build the 843 MiB tower on CPU so its weights never touch GPU allocator segments during load;
+        # keep only patch_embed, pos_embed, input_norm, rotary_pos_emb and module buffers (~10 MiB) on GPU.
+        with torch.device("cpu"):
+            orig_init(self, *args, **kwargs)
+        for attr in ("patch_embed", "input_norm", "pos_embed", "rotary_pos_emb"):
+            sub = getattr(self, attr, None)
+            if sub is not None:
+                sub.to(dev)
+        for m in _streamed_modules(self):
+            _move_buffers_to(m, dev)
 
     def forward(self, x, grid_thw, *args, **kwargs):
         if not getattr(self, "_exl3_streamed", False):
@@ -105,6 +151,7 @@ def install():
             return out
         return orig_forward(self, x, grid_thw, *args, **kwargs)
 
+    cls.__init__ = __init__
     cls.forward = forward
     cls._exl3_vision_stream = True
     logger.info("exl3rocm: %s=1: Qwen3-VL vision tower weights will be streamed from host memory", ENV)
