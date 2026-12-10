@@ -16,7 +16,10 @@ tool calls, vision, **256k-token context**, and **~209 tok/s speculative decodin
 - **Fast follow-up turns:** prefix caching in all `*-host` profiles (`1.6–2.0 s` to start a follow-up turn after a 258k-token conversation).
 - **Default: vision + MTP-2 + full 256k context** (`vision-mtp2-256k-host`): 1 MP images, **180.6 tok/s** median served decode (**212.2 tok/s** code), full `262,144`-token context with host K/V and prefix caching, **`14,290 MiB` fdinfo (`14,448 MiB` server peak, ~1.45 GiB desktop headroom)**; `vision-mtp2-128k-host` runs the same at `131,072` tokens (`14,176 MiB` fdinfo / `14,410 MiB` server peak).
 - **Vision & concurrency:** 1 MP images up to 256k context (`vision-256k-host`, streaming weights from pinned host RAM at ~1 s/image and ~10 MiB idle VRAM), and two parallel requests (`2x64k-host`, 151+ tok/s combined).
-- **Checkpoint:** Mia-AiLab's upgraded quant of 2026-12-06 (KL to BF16 -20%; held-out perplexity -1.1%) with Qwen's updated MTP head of 2026-12-07 spliced in ([details](docs/QWEN4.md#checkpoint-upgrade-2026-12-08)).
+- **Checkpoints:**
+  - **Stock (`2.67 bpw`):** Mia-AiLab's upgraded quant of 2026-12-06 (KL to BF16 -20%; held-out perplexity -1.1%) with Qwen's updated MTP head of 2026-12-07 spliced in ([details](docs/QWEN4.md#checkpoint-upgrade-2026-12-08)).
+  - **Abliterated / Unbound (`2.92 bpw`, ready-to-serve):** [`Luke6allo/Qwen4-35B-A3B-Unbound-EXL3-16GB`](https://huggingface.co/Luke6allo/Qwen4-35B-A3B-Unbound-EXL3-16GB) — quantized with ExLlamaV3 `v1.7.1` (`27 × (3,3,3) + 13 × (2,2,3)`, `6 bpw` head, `mcg`, `--scaled_hessian`, baked-in `2026-12-07` MTP head, raw BF16 PLE) from **Qwen4-35B-A3B-Unbound by nokeep** ([nokeep.ai](https://nokeep.ai), `v1.1`). Verified on RX 9070 XT at **180.0 tok/s** median (**231.4 tok/s** code, **5/5** 128k needle, `14,634 MiB` fdinfo @ 128k / `14,795 MiB` KFD @ 256k; `serve-qwen4.sh` auto-adjusts the VRAM headroom check for the `+473 MiB` denser weights).
+- **Phase-aware sampling & server hygiene:** `serve-qwen4.sh` defaults to `0.90` temperature inside `<think>` (`EXL3_THINK_TEMPERATURE`, zero-sync GPU scaling in `phase_temperature.py`) and `0.6` for final answers (`EXL3_ANSWER_TEMPERATURE`), disables ROCm profiler idle CPU spin (`ROCPROFILER_REGISTER_ENABLED=0`), and tees server logs to `~/.cache/vllm-main-exl3/serve.log`.
 
 This repository provides a vLLM plugin ([`vllm_plugin/`](vllm_plugin/README.md)) backed by custom gfx1201 HIP kernels atop a pinned ROCm port of ExLlamaV3 plus a native vLLM main build script for gfx1201. No weights or compiled binaries are distributed here.
 
@@ -50,8 +53,8 @@ cd qwen4-35b-exl3-rdna4
 #    (~25 min plus downloads; re-running skips finished steps; --check previews actions)
 vllm_plugin/tools/build_vllm_main.sh
 
-# 2. Download the tested checkpoint (56 GB) and Qwen's updated MTP head (0.35 GB), then splice the head in.
-#    On btrfs, disable compression before downloading:
+# 2. Download a tested checkpoint (53–56 GB). On btrfs, disable compression before downloading (`chattr +m`):
+#    Option A — Stock Qwen4 (Mia-AiLab 2.67 bpw + splice Qwen's updated 2026-12-07 MTP head):
 #    mkdir -p ~/models/qwen4-35b-a3b-exl3-16gb-mia && chattr +m ~/models/qwen4-35b-a3b-exl3-16gb-mia
 uvx --from huggingface_hub hf download Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB \
   --revision 550992c508ef102309bb4e80b0c2bc3053c1a780 --local-dir ~/models/qwen4-35b-a3b-exl3-16gb-mia
@@ -59,6 +62,13 @@ uvx --from huggingface_hub hf download turboderp/Qwen4-35B-A3B-exl3 mtp3.safeten
   --revision 09730264559e1fefd927d2b69dc8470a619619c7 --local-dir ~/models/qwen4-mtp-head
 python3 vllm_plugin/tools/splice_mtp_head.py ~/models/qwen4-35b-a3b-exl3-16gb-mia \
   ~/models/qwen4-mtp-head/mtp3.safetensors ~/models/qwen4-35b-a3b-exl3-16gb
+
+#    Option B — Abliterated / Unbound (Luke6allo 2.92 bpw EXL3, 2026-12-07 MTP head baked in — no splicing needed):
+#    mkdir -p ~/models/qwen4-35b-a3b-unbound-exl3-16gb && chattr +m ~/models/qwen4-35b-a3b-unbound-exl3-16gb
+# uvx --from huggingface_hub hf download Luke6allo/Qwen4-35B-A3B-Unbound-EXL3-16GB \
+#   --local-dir ~/models/qwen4-35b-a3b-unbound-exl3-16gb
+# MODEL_DIR=~/models/qwen4-35b-a3b-unbound-exl3-16gb ./serve-qwen4.sh                 # 256k (desktop <= ~950 MiB)
+# MODEL_DIR=~/models/qwen4-35b-a3b-unbound-exl3-16gb ./serve-qwen4.sh vision-mtp2-128k-host  # extra desktop headroom
 
 # Optional (for dflash2-* profiles): download the DFlash2 drafter (~0.8 GB)
 uvx --from huggingface_hub hf download RadixArk/Qwen4-35B-A3B-Dflash2 \
@@ -166,4 +176,4 @@ All profiles default to `EXL3_HC_EXL3=0`: quantizing hyper-connection `hc_up` (p
 
 ## Upstream and Licensing
 
-MIT-licensed (see [LICENSE](LICENSE)). Kernels build on [CarouselAether/rocm_exl3](https://github.com/CarouselAether/rocm_exl3) (a ROCm port of [ExLlamaV3](https://github.com/turboderp-org/exllamav3)). Plugin structure is adapted from [0xSero/exl3xpu](https://github.com/0xSero/exl3xpu); exact-row Octave and 4-bit KV attention kernels are adapted from [vLLM](https://github.com/vllm-project/vllm) (Apache-2.0). Model weights ([Qwen4-35B-A3B](https://huggingface.co/Qwen), quantized by [Mia-AiLab](https://huggingface.co/Mia-AiLab); optional [RadixArk DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)) are downloaded separately under their own licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+MIT-licensed (see [LICENSE](LICENSE)). Kernels build on [CarouselAether/rocm_exl3](https://github.com/CarouselAether/rocm_exl3) (a ROCm port of [ExLlamaV3](https://github.com/turboderp-org/exllamav3)). Plugin structure is adapted from [0xSero/exl3xpu](https://github.com/0xSero/exl3xpu); exact-row Octave and 4-bit KV attention kernels are adapted from [vLLM](https://github.com/vllm-project/vllm) (Apache-2.0). Model weights ([Qwen4-35B-A3B](https://huggingface.co/Qwen), quantized by [Mia-AiLab](https://huggingface.co/Mia-AiLab); abliterated [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) quantized at [`Luke6allo/Qwen4-35B-A3B-Unbound-EXL3-16GB`](https://huggingface.co/Luke6allo/Qwen4-35B-A3B-Unbound-EXL3-16GB); optional [RadixArk DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)) are downloaded separately under their own licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

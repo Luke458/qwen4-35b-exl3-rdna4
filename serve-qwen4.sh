@@ -29,7 +29,9 @@
 #
 # Endpoint: http://127.0.0.1:8000/v1, model "qwen4-35b-a3b". Ctrl-C stops the server.
 # Overrides: MODEL_DIR (default ~/models/qwen4-35b-a3b-exl3-16gb), DFLASH_DIR (default ~/models/qwen4-35b-a3b-dflash2),
-# EXL3_EXT_DIR (default ~/models/exl3ext-main), VENV (default <repo>/.venv-vllm). Keep models on uncompressed storage.
+# EXL3_EXT_DIR (default ~/models/exl3ext-main), VENV (default <repo>/.venv-vllm), VLLM_LOG_FILE (default
+# ~/.cache/vllm-main-exl3/serve.log; set to "" or 0 to disable), EXL3_THINK_TEMPERATURE (default 0.90; 0 to disable),
+# EXL3_ANSWER_TEMPERATURE (default 0.6; "auto" for checkpoint default). Keep models on uncompressed storage.
 set -euo pipefail
 HERE=$(dirname "$(realpath "$0")")
 
@@ -157,7 +159,7 @@ list_profiles() {
 PROFILE=${1:-$DEFAULT_PROFILE}
 [ $# -gt 0 ] && shift
 case "$PROFILE" in
-  -h|--help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help) sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   --list) list_profiles; exit 0 ;;
 esac
 CTX='' KV_BYTES='' PEAK='' KV_DTYPE='' HC='' MODE=''
@@ -256,27 +258,83 @@ if (exec 3<>/dev/tcp/127.0.0.1/8000) 2>/dev/null; then
   echo "something is already listening on 127.0.0.1:8000 (another server?); stop it first" >&2; exit 1
 fi
 
+LOG_FILE=${VLLM_LOG_FILE-${VLLM_CACHE_ROOT:-$HOME/.cache/vllm-main-exl3}/serve.log}
+if [ -n "$LOG_FILE" ] && [ "$LOG_FILE" != "0" ] && [ "$LOG_FILE" != "off" ]; then
+  mkdir -p "$(dirname "$LOG_FILE")"
+  [ -s "$LOG_FILE" ] && mv -f "$LOG_FILE" "${LOG_FILE}.prev"
+  echo "log: $LOG_FILE (previous run saved to ${LOG_FILE}.prev; set VLLM_LOG_FILE=0 to disable)"
+  exec > >(tee -i "$LOG_FILE") 2>&1
+fi
+
 vram_mib() {  # prints "<used> <total>" in MiB, or nothing if rocm-smi is unavailable
   command -v rocm-smi >/dev/null || return 0
   rocm-smi --showmeminfo vram 2>/dev/null | awk '/Used Memory/ {u=$NF} /Total Memory/ {t=$NF} END {if (t) print int(u/1048576), int(t/1048576)}'
 }
+# Profile peak estimates are calibrated for Mia-AiLab's checkpoint (~13,130 MiB of non-HC, non-PLE, non-vision
+# weights). Denser EXL3 quants (e.g. 2.92 bpw Unbound: +473 MiB) raise the actual GPU peak by the weight delta.
+checkpoint_extra_vram_mib() {
+  "$VENV/bin/python" - "$1" 2>/dev/null <<'PY' || echo 0
+import glob, json, os, struct, sys
+d = sys.argv[1]
+sz = 0
+for sf in glob.glob(os.path.join(d, "*.safetensors")):
+    with open(sf, "rb") as f:
+        hdr = json.loads(f.read(struct.unpack("<Q", f.read(8))[0]))
+    for k, v in hdr.items():
+        if k == "__metadata__":
+            continue
+        if ("per_layer" in k or "ngram" in k or "visual." in k
+                or "hc_up" in k or "hc_down" in k or "hyper" in k):
+            continue
+        sz += v["data_offsets"][1] - v["data_offsets"][0]
+delta = int(round(sz / 1048576.0 - 13130.1))
+print(delta if delta > 32 else 0)
+PY
+}
+EXTRA_VRAM_MIB=$(checkpoint_extra_vram_mib "$MODEL_DIR")
+EFF_PEAK=$(( PEAK + EXTRA_VRAM_MIB ))
 read -r USED TOTAL < <(vram_mib) || true
 if [ -n "${USED:-}" ] && [ -n "${TOTAL:-}" ]; then
-  ALLOWED=$(( VRAM_LIMIT_MIB - PEAK ))
-  echo "VRAM: ${USED} MiB in use by other apps now; the $PROFILE profile peaks at ~${PEAK} MiB, which leaves" \
+  ALLOWED=$(( VRAM_LIMIT_MIB - EFF_PEAK ))
+  EXTRA_NOTE=""
+  if [ "$EXTRA_VRAM_MIB" -gt 0 ]; then
+    EXTRA_NOTE=" (baseline ${PEAK} + ${EXTRA_VRAM_MIB} MiB denser weights)"
+  fi
+  echo "VRAM: ${USED} MiB in use by other apps now; the $PROFILE profile peaks at ~${EFF_PEAK} MiB${EXTRA_NOTE}, which leaves" \
     "${ALLOWED} MiB for them under ${VRAM_LIMIT_MIB} MiB (card total ${TOTAL} MiB)"
   if [ "$USED" -gt "$ALLOWED" ]; then
     echo "warning: too little VRAM headroom for $PROFILE; close GPU-heavy apps or use a profile with a lower peak" \
       "(./serve-qwen4.sh --list)" >&2
   fi
 else
-  echo "VRAM: rocm-smi not available, skipping the headroom check (the $PROFILE profile peaks at ~${PEAK} MiB)"
+  echo "VRAM: rocm-smi not available, skipping the headroom check (the $PROFILE profile peaks at ~${EFF_PEAK} MiB)"
 fi
 if [ -n "${VLLM_API_KEY:-}" ]; then
   echo "note: VLLM_API_KEY is set in this shell, so the server requires it (Authorization: Bearer ...)"
 fi
 
+# Phase-aware sampling defaults: Qwen4's generation_config.json ships temperature=1.0 (which causes long-context
+# reasoning stalls), so override default answer temperature to 0.6 and use EXL3_THINK_TEMPERATURE=0.90 inside
+# <think> (phase_temperature.py). Respect explicit --generation-config / --override-generation-config CLI args.
+USER_SET_GEN_CFG=0
+for arg in "$@"; do
+  case "$arg" in
+    --generation-config|--generation-config=*|--override-generation-config|--override-generation-config=*)
+      USER_SET_GEN_CFG=1 ;;
+  esac
+done
+GEN_ARGS=()
+if [ "$USER_SET_GEN_CFG" = "0" ]; then
+  ANSWER_TEMP=${EXL3_ANSWER_TEMPERATURE-0.6}
+  if [ -n "$ANSWER_TEMP" ] && [ "$ANSWER_TEMP" != "auto" ]; then
+    GEN_ARGS=(--override-generation-config "{\"temperature\":$ANSWER_TEMP}")
+  fi
+  export EXL3_THINK_TEMPERATURE=${EXL3_THINK_TEMPERATURE:-0.90}
+  echo "sampling: default answer temp ${ANSWER_TEMP:-auto}, <think> temp ${EXL3_THINK_TEMPERATURE:-0} (EXL3_THINK_TEMPERATURE=0 to disable)"
+fi
+
 echo "starting $PROFILE profile ($CTX tokens, $MODE, $KV_DTYPE KV); ~30 s with the checkpoint in the page cache, longer from a cold disk"
 echo "endpoint: http://127.0.0.1:8000/v1  model: $SERVED_NAME  (ready when vLLM logs 'Application startup complete')"
 exec "$HERE/vllm_plugin/run_exl3_native.sh" "$MODEL_DIR" "$SERVED_NAME" \
-  "${COMMON_ARGS[@]}" "${PREFIX_ARGS[@]}" "${MODE_ARGS[@]}" --kv-cache-dtype "$KV_DTYPE" --max-model-len "$CTX" --kv-cache-memory-bytes "$KV_BYTES" "$@"
+  "${COMMON_ARGS[@]}" "${PREFIX_ARGS[@]}" "${MODE_ARGS[@]}" "${GEN_ARGS[@]}" \
+  --kv-cache-dtype "$KV_DTYPE" --max-model-len "$CTX" --kv-cache-memory-bytes "$KV_BYTES" "$@"

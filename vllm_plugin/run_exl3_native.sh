@@ -21,6 +21,9 @@ ls "$EXL3_EXT_DIR"/exllamav3_ext*.so >/dev/null 2>&1 || { echo "kernel extension
 export PYTHONPATH="$EXL3_EXT_DIR${PYTHONPATH:+:$PYTHONPATH}"
 export GPU_MAX_HW_QUEUES=${GPU_MAX_HW_QUEUES:-1}
 export EXL3_GEMV_FUSED_HAD=${EXL3_GEMV_FUSED_HAD:-1}
+# ROCm: PyTorch's profiler registration leaves the HSA runtime's event thread spinning at 100% of one CPU
+# core from the first GPU op until exit, even while idle (export ROCPROFILER_REGISTER_ENABLED=1 to profile).
+export ROCPROFILER_REGISTER_ENABLED=${ROCPROFILER_REGISTER_ENABLED:-0}
 # vLLM's and Triton's caches outside ~/.cache/vllm (kept apart from other vLLM installs). Triton's kernel
 # cache persists so a start does not recompile them (the first long prompt after a start paid ~1.2 s for its
 # prefill attention variant, experiments/0027). One directory for text-only and vision runs: the 0.28 split

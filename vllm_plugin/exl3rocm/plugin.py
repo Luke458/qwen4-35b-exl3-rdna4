@@ -781,10 +781,9 @@ def _install_qwen4_processor_fallback():
     if getattr(orig, "_exl3_qwen4", False):
         return
 
-    def _missing_qwen4(path):
+    def _qwen4_fast_fallback(path):
         try:
-            if not os.path.isdir(path) or os.path.exists(os.path.join(path, "tokenization_qwen4.py")) \
-                    or not os.path.isfile(os.path.join(path, "tokenizer.json")):
+            if not os.path.isdir(path) or not os.path.isfile(os.path.join(path, "tokenizer.json")):
                 return False
             with open(os.path.join(path, "tokenizer_config.json")) as f:
                 return json.load(f).get("tokenizer_class") == "Qwen4Tokenizer"
@@ -792,8 +791,8 @@ def _install_qwen4_processor_fallback():
             return False
 
     def from_pretrained(cls, pretrained_model_name_or_path, *args, **kwargs):
-        if not kwargs.get("trust_remote_code") and _missing_qwen4(str(pretrained_model_name_or_path)):
-            logger.info_once("exl3rocm: Qwen4 remote-code tokenizer not shipped; using %s/tokenizer.json",
+        if not kwargs.get("trust_remote_code") and _qwen4_fast_fallback(str(pretrained_model_name_or_path)):
+            logger.info_once("exl3rocm: Qwen4Tokenizer without trust_remote_code; using %s/tokenizer.json",
                              pretrained_model_name_or_path)
             kwargs.pop("trust_remote_code", None)
             return PreTrainedTokenizerFast.from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
@@ -1590,6 +1589,8 @@ def register():
     dflash.install()  # Qwen4 DFlash2 drafter taps (EXL3_DFLASH_TAPS)
     from . import vram_opt
     vram_opt.install()  # Shared capture stream + RDNA4 Triton top-k/top-p sampler & HiSparse sort
+    from . import phase_temperature
+    phase_temperature.install()  # EXL3_THINK_TEMPERATURE: a separate sampling temperature inside <think>
     _install_qwen4_processor_fallback()
     if os.environ.get("EXL3_KV_EMU_INT4") or os.environ.get("EXL3_KV_STATS") or os.environ.get("EXL3_KV_SAMPLES"):
         _install_kv_int4_emulation(os.environ.get("EXL3_KV_EMU_INT4", ""))
