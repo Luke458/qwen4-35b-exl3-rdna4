@@ -9,8 +9,8 @@ tool calls, vision, **256k-token context**, and **~209 tok/s speculative decodin
 
 - **Near-roofline RDNA4 decode (`0001`–`0012` kernel patches + Triton fusions):**
   - **Plain single-stream decode:** **137.6 tok/s** offline (with `gdn_decode_fused` + `in_proj_ba` fold, deferred MoE combine, `w8a16_rows`, and patch `0011` rotation overlap; up from 129.3 tok/s with `0001`–`0010`).
-  - **MTP-2 / MTP-3 speculative decoding:** **208.1–208.7 tok/s** overall (**255 tok/s code, 269 tok/s math**, `11.2–12.9 ms/step`, `12.46 GiB` weights) on GPU-only KV, and **180.6 tok/s** served (**212.2 tok/s code**) at full 256k host KV + vision — powered by streaming-LDS heterogeneous multi-row GEMV (`MR=2/4/6/8/16`, `lm_head` at up to **610 GB/s**), fused shared+deduplicated-routed multi-token MoE (`0008`), and fused single-launch GDN decode (`gdn_decode_fused.py`).
-  - **DFlash2 speculative decoding (`N=5`):** **198.7 tok/s** overall (**275.9 tok/s code, 298.2 tok/s math**, `14.74 ms/step`, `12.37 GiB` weights, `14,645 MiB` server peak) — quantizing all 33 dense drafter linears to single-kernel W8A16 G128 INT8 (-256 MiB VRAM, 3.8× faster drafter GEMMs), pruning `compute_candidates` to the target's draft vocabulary (`-0.74 ms/step`), and eliminating tap clones.
+  - **MTP-2 / MTP-3 speculative decoding:** **208.1–208.7 tok/s** overall (**255 tok/s code, 269 tok/s math**, `11.2–12.9 ms/step`, `12.46 GiB` weights) on GPU-only KV; at full **256k host KV + vision**, `vision-mtp2-256k-host` reaches **180.6 tok/s** median (**212.2 tok/s code**) and `vision-mtp3-256k-host` reaches **229.5 tok/s code / 211.1 tok/s at 137k** (`14,367 MiB` KFD) — powered by streaming-LDS heterogeneous multi-row GEMV (`MR=2/4/6/8/16`, `lm_head` at up to **610 GB/s**), fused shared+deduplicated-routed multi-token MoE (`0008`), fused single-launch GDN decode (`gdn_decode_fused.py`), and our L2-scratch HiSparse residency resolver (`hisparse_resolver.py`).
+  - **DFlash2 speculative decoding (`N=5`):** **198.7 tok/s** overall (**275.9 tok/s code, 298.2 tok/s math**, `14.74 ms/step`, `12.37 GiB` weights, `14,645 MiB` server peak) on GPU KV, and now **full 256k / 128k host KV + vision** (`vision-dflash2-256k-host`: **221.5 tok/s code**, `14,506 MiB` KFD; `vision-dflash2-128k-host` on Unbound `2.92 bpw`: **277.0 tok/s code**, `14,820 MiB` KFD, 102k needle PASS) — quantizing all 33 dense drafter linears to single-kernel W8A16 G128 INT8 (-256 MiB VRAM, 3.8× faster drafter GEMMs), pruning `compute_candidates` to the target's draft vocabulary (`-0.74 ms/step`), and eliminating tap clones.
 - **Zero-loss VRAM reclamation (`-469 MiB` @ 256k, `-367 MiB` @ 128k):** Host-init streamed vision, elided HiSparse Octave shadow tables (`-50 MiB`), slim shared-prefill exact ring (`-37 MiB`), `RECON_SLICE_N=8192` (`-36 MiB`), shared graph-capture stream, RDNA4 Triton top-k/top-p sampler & HiSparse sort (`-37 to -64 MiB` non-torch `torch.sort` code objects), packed FP8 QSA indexer (`-64 / -128 MiB` at `+0.0005` long-context KL), PyTorch `hipBLASLt` prefill GEMMs (`-42 MiB` rocBLAS/workspace) + shared MoE prefill buffer (`-32 MiB`), and slim serving extension patch `0012` (`-24 MiB` fatbin/locks). Frees ~7.3 full `3/3/3` EXL3 expert layers (`64 MiB/layer`) of headroom on a 16 GB card.
 - **Full 256k context on 16 GB:** vLLM's Octave KV cache (`octave_k3v4`, 3–4 bits/value) with attention K/V kept in 2 GiB of pinned host RAM (vLLM HiSparse wired for AMD by this repo). Recall of five hidden vault codes is 5/5 at 258k tokens.
 - **Fast follow-up turns:** prefix caching in all `*-host` profiles (`1.6–2.0 s` to start a follow-up turn after a 258k-token conversation).
@@ -68,16 +68,19 @@ python3 vllm_plugin/tools/splice_mtp_head.py ~/models/qwen4-35b-a3b-exl3-16gb-mi
 # uvx --from huggingface_hub hf download Luke6allo/Qwen4-35B-A3B-Unbound-EXL3-16GB \
 #   --local-dir ~/models/qwen4-35b-a3b-unbound-exl3-16gb
 # MODEL_DIR=~/models/qwen4-35b-a3b-unbound-exl3-16gb ./serve-qwen4.sh                 # 256k (desktop <= ~950 MiB)
-# MODEL_DIR=~/models/qwen4-35b-a3b-unbound-exl3-16gb ./serve-qwen4.sh vision-mtp2-128k-host  # extra desktop headroom
+# MODEL_DIR=~/models/qwen4-35b-a3b-unbound-exl3-16gb ./serve-qwen4.sh vision-mtp2-128k-host     # extra desktop headroom
+# MODEL_DIR=~/models/qwen4-35b-a3b-unbound-exl3-16gb ./serve-qwen4.sh vision-dflash2-128k-host  # 277 code tok/s, ~1 GiB headroom
 
-# Optional (for dflash2-* profiles): download the DFlash2 drafter (~0.8 GB)
+# Optional (for *dflash2* profiles): download the DFlash2 drafter (~0.8 GB)
 uvx --from huggingface_hub hf download RadixArk/Qwen4-35B-A3B-Dflash2 \
   --local-dir ~/models/qwen4-35b-a3b-dflash2
 
 # 3. Serve (--list prints all profiles and desktop VRAM headroom)
-./serve-qwen4.sh                 # default: vision-mtp2-256k-host (images, MTP-2 ~181 tok/s, full 256k, prefix caching)
-./serve-qwen4.sh mtp3-64k        # fastest all-round (~209 tok/s, 64k context)
-./serve-qwen4.sh dflash2-16k     # fastest code & math (~276 code / 298 math tok/s)
+./serve-qwen4.sh                           # default: vision-mtp2-256k-host (images, MTP-2 ~181 tok/s, full 256k, PC)
+./serve-qwen4.sh vision-mtp3-256k-host     # 256k + images + MTP-3 (230 code / 211 tok/s @ 137k, L2 HiSparse resolver)
+./serve-qwen4.sh vision-dflash2-256k-host  # 256k + images + DFlash2 N=5 INT8 (L2 HiSparse resolver)
+./serve-qwen4.sh mtp3-64k                  # fastest GPU-only all-round (~209 tok/s, 64k context)
+./serve-qwen4.sh dflash2-16k               # fastest GPU-only code & math (~276 code / 298 math tok/s)
 ```
 
 `build_vllm_main.sh` clones vLLM at the pinned commit into `vendor/vllm-main`, builds `.venv-vllm` (torch 2.14.0+rocm7.2), compiles vLLM for `gfx1201`, and builds the patched kernel extension into `~/models/exl3ext-main`. After pulling new kernel patches under `vllm_plugin/patches/exl3-fork/`, re-run `build_vllm_main.sh`: it detects patch hash changes and rebuilds only the extension.
@@ -101,7 +104,9 @@ All profiles default to `EXL3_HC_EXL3=0`: quantizing hyper-connection `hc_up` (p
 
 **Recommended starting points:**
 - `vision-mtp2-256k-host` *(default)*: **all features at full context** — 1 MP images, MTP-2 (**180.6 tok/s** median served decode, **212.2 tok/s** code), full `262,144`-token context with K/V in 2 GiB pinned host RAM + FP8 indexer, prefix caching (`1.8–2.0 s` follow-ups at 258k, 5/5 needle), `14,290 MiB` fdinfo (`14,448 MiB` server peak, **1,450 MiB** desktop headroom).
-- `vision-mtp2-128k-host`: the same at full `131,072` tokens (**180.2 tok/s** served, 128k needle 5/5, `1.6–2.2 s` follow-ups), `14,176 MiB` fdinfo (`14,410 MiB` server peak, **1,490 MiB** desktop headroom).
+- `vision-mtp3-256k-host`: **fastest long-context all-rounder** — 256k + images + MTP-3 via our L2-scratch HiSparse resolver (`278 KiB` scratch / `4.1 KiB` LDS): **229.5 tok/s** code, **174.3 tok/s** median served, **211.1 tok/s** decode at 137k (needle PASS, `2.25 s` cached follow-up), `14,367 MiB` KFD (`14,533 MiB` server peak, **1,365 MiB** desktop headroom).
+- `vision-dflash2-256k-host` / `vision-dflash2-128k-host`: **256k or 128k + images + DFlash2 `N=5` INT8** via our L2-scratch HiSparse resolver (`410 KiB` scratch / `4.9 KiB` LDS): **221.5 tok/s** code / **180.4 tok/s** at 137k (`0.81 s` cached follow-up, `14,506 MiB` KFD / `14,531 MiB` server peak) on stock Mia, and **277.0 tok/s** code / **175.8 tok/s** at 102k (`14,820 MiB` KFD) on Unbound `2.92 bpw` at 128k.
+- `vision-mtp2-128k-host`: the same as default at full `131,072` tokens (**180.2 tok/s** served, 128k needle 5/5, `1.6–2.2 s` follow-ups), `14,176 MiB` fdinfo (`14,410 MiB` server peak, **1,490 MiB** desktop headroom).
 - `mtp3-64k`: **best all-round** — **208.7 tok/s** overall (255 code / 269 math), 64k GPU KV, 1,039 MiB desktop headroom.
 - `mtp2-64k`: **lowest step latency** — **208.1 tok/s** overall (`11.24 ms/step`), strong even on low-acceptance creative prose.
 - `dflash2-16k`: **fastest for code & math** — **198.7 tok/s** overall, **275.9 code / 298.2 math**, 1,255 MiB desktop headroom.
@@ -116,6 +121,9 @@ All profiles default to `EXL3_HC_EXL3=0`: quantizing hyper-connection `hc_up` (p
 | Profile | Context | Spec Method | KV Pool | Measured Decode | Server Peak (fdinfo) | Desktop Headroom |
 |---|---:|---|---|---|---|---:|
 | `vision-mtp2-256k-host` *(default)* | 262,144 | MTP-2 (`[1,3]`) | Octave + FP8 idx, 600 MiB GPU + 2 GiB host, PC | **180.6 tok/s served** (212 code) + 1 MP images | 14,450 MiB (**14,290**) | **1,450 MiB** |
+| `vision-mtp3-256k-host` | 262,144 | MTP-3 (`[1,4]`) | Octave + FP8 idx, 630 MiB GPU + 2 GiB host, PC | **174.3 tok/s served** (**230 code** / **211 @ 137k**) + images | 14,535 MiB (**14,367**) | **1,365 MiB** |
+| `vision-dflash2-256k-host` | 262,144 | DFlash2 `N=5` INT8 (`[1,6]`) | Octave + FP8 idx, 750 MiB GPU + 2 GiB host, PC | **157.1 tok/s served** (**222 code** / 180 @ 137k) + images | 14,535 MiB (**14,506**) | **1,365 MiB** |
+| `vision-dflash2-128k-host` | 131,072 | DFlash2 `N=5` INT8 (`[1,6]`) | Octave + FP8 idx, 692 MiB GPU + 2 GiB host, PC | **277 code / 176 @ 102k** (Unbound `2.92 bpw`) + images | ~14,415 MiB (Unbound **14,820**) | **1,485 MiB** |
 | `vision-mtp2-128k-host` | 131,072 | MTP-2 (`[1,3]`) | Octave + FP8 idx, 548 MiB GPU + 2 GiB host, PC | **180.2 tok/s served** (212 code) + 1 MP images | 14,410 MiB (**14,176**) | **1,490 MiB** |
 | `mtp2-128k-host` | 131,072 | MTP-2 (`[1,3]`) | Octave + FP8 idx, 548 MiB GPU + 2 GiB host, PC | ~180 tok/s served (text-only) | ~14,410 MiB | ~1,490 MiB |
 | `mtp3-64k` | 65,536 | MTP-3 (`[1,4]`) | Octave, 600 MiB GPU | **208.7 tok/s** offline (255 code / 269 math) | 14,861 MiB | 1,039 MiB |
@@ -141,7 +149,7 @@ All profiles default to `EXL3_HC_EXL3=0`: quantizing hyper-connection `hc_up` (p
 
 *(PC = prefix caching enabled. All profiles use 1,024-token prefill chunks, breakable CUDA graphs, `HSA_SCRATCH_SINGLE_LIMIT=33554432`, `HIPBLASLT_WORKSPACE_SIZE=4096` and `EXL3_QSA_LOGITS_MIB=32`. Served decode = median of `bench_client.py`'s six 256-token greedy requests through the HTTP server; the offline `--bench-mtp` numbers above run without the API server. The three MTP-2 host profiles were measured 2026-12-09 with a near-full needle prompt, cached follow-ups, images and sampled requests; profiles measured before then now peak somewhat lower.)*
 
-**MTP with HiSparse:** HiSparse's residency resolver keeps two words per selected row of every query row in 64 KiB of LDS. MTP-2 (3 query rows) fits only with its hot-row ring at 6,153 rows or fewer (`--attention-config '{"hisparse_config":{"device_buffer_size":6153}}'`, set by the `*mtp2host*` modes); MTP-3 and up do not fit at any ring size, so there is no MTP-3 host profile.
+**MTP-3 and DFlash2 with HiSparse (L2-scratch residency resolver):** Stock vLLM keeps HiSparse's union hash table and compacted LRU array in LDS, which on RDNA4's 64 KiB LDS caps Qwen4 at 3 query rows (MTP-2, `device_buffer_size <= 6,153`) and blocks MTP-3 (`q=4`) and DFlash2 (`q=6`). Our custom HIP kernel [`exl3rocm/csrc/hisparse_resolver/resolver.hip`](vllm_plugin/exl3rocm/csrc/hisparse_resolver/resolver.hip) (installed by [`hisparse_resolver.py`](vllm_plugin/exl3rocm/hisparse_resolver.py), disable with `EXL3_HISPARSE_L2_RESOLVER=0`) moves those tables into `< 0.5 MiB` of per-request L2-hot global scratch with RDNA4 workgroup/SE fences, dropping dynamic LDS to **2.3–4.9 KiB** (`40 µs` for MTP-3, `54 µs` for DFlash2 `N=5`, bit-exact vs stock LDS and CPU reference). `serve-qwen4.sh` aligns hot buffers to the `2,176`-token HMA block size (`6,528` / `10,880` / `13,056` rows for MTP-2 / MTP-3 / DFlash2 `N=5`).
 
 ## Architecture & Key Optimizations
 
@@ -153,7 +161,7 @@ All profiles default to `EXL3_HC_EXL3=0`: quantizing hyper-connection `hc_up` (p
   - `0011` & `0012`: Rotation-overlap prefetch + 8-tile 2–3-bit grouping (`0011`), and slim serving extension (`0012`, `EXL3_SLIM_SERVING=1`, dropping 52 unused cooperative GEMM/quantizer TUs and shrinking lock/workspace pools for **`-24 MiB`** permanent non-torch VRAM and 2× faster builds).
 - **Triton, Decode & VRAM Optimizations (`vllm_plugin/exl3rocm/`):**
   - Single-launch fused GDN decode (`gdn_decode_fused.py`, conv1d + delta-rule + gated RMSNorm + `in_proj_ba` with zero-spill HMA stride alignment), deferred MoE combine fused into `hc_combine_norm`, single-kernel W8A16 G128 INT8 Triton WMMA + rows kernel (`w8a16_linear.py`) backing DFlash2's 33 dense linears and Qwen4's 81 `hc_down` layers, single-block `moe_route_dedup`, fused QSA indexer prepare + `mul_sigmoid` gate, and draft-vocab pruned DFlash2 `compute_candidates`.
-  - VRAM reclamation (`vram_opt.py`, `topk_topp_rdna4.py`, `hisparse_qsa.py`, `octave.py`, `ops.py`, `moe_ops.py`, `vision_stream.py`): 64-split RDNA4 Triton top-k/top-p sampler & HiSparse int32 sort (`112.8 µs`, avoids `torch.sort` code objects), packed FP8 QSA indexer (`indexer_kv_dtype="fp8"`), elided HiSparse Octave shadow tables, slim shared-prefill exact ring (`44.2 → 6.84 MiB`), PyTorch `hipBLASLt` prefill GEMMs (`torch.mm`/`torch.bmm`, eliminating rocBLAS + `DevCtx::get_ws`), shared MoE prefill buffer, `RECON_SLICE_N=8192`, shared graph-capture stream, and host-constructed streamed vision weights.
+  - VRAM reclamation & HiSparse (`vram_opt.py`, `topk_topp_rdna4.py`, `hisparse_qsa.py`, `hisparse_resolver.py` / `csrc/hisparse_resolver/resolver.hip`, `octave.py`, `phase_temperature.py`, `ops.py`, `moe_ops.py`, `vision_stream.py`): L2-scratch HiSparse residency resolver lifting RDNA4's 64 KiB LDS cap (unlocking 256k MTP-3 and DFlash2 `N=5`), 64-split RDNA4 Triton top-k/top-p sampler & HiSparse int32 sort (`112.8 µs`, avoids `torch.sort` code objects), packed FP8 QSA indexer (`indexer_kv_dtype="fp8"`), elided HiSparse Octave shadow tables, slim shared-prefill exact ring (`44.2 → 6.84 MiB`), PyTorch `hipBLASLt` prefill GEMMs (`torch.mm`/`torch.bmm`, eliminating rocBLAS + `DevCtx::get_ws`), shared MoE prefill buffer, `RECON_SLICE_N=8192`, shared graph-capture stream, zero-sync phase-aware `<think>` temperature scaling, and host-constructed streamed vision weights.
   - Every optimization ships with a `=0` environment kill switch and bitwise/KL verification (details in [`vllm_plugin/README.md`](vllm_plugin/README.md), [`docs/QWEN4.md`](docs/QWEN4.md), and [`docs/BANDWIDTH_OPTIMIZATION_PLAN.md`](docs/BANDWIDTH_OPTIMIZATION_PLAN.md)).
 
 ## Limits

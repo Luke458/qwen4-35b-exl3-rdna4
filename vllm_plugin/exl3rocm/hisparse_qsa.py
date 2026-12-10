@@ -657,6 +657,12 @@ def install() -> None:
     if os.environ.get("EXL3_HISPARSE_QSA", "1") == "0":
         return
     try:
+        from . import hisparse_resolver
+
+        hisparse_resolver.install()
+    except Exception as e:
+        logger.warning("exl3rocm: HiSparse L2 resolver not installed: %s", e)
+    try:
         _install_sched_debug()
     except Exception as e:  # debug only
         logger.warning("exl3rocm: HiSparse scheduler debug not installed: %s", e)

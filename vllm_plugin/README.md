@@ -40,7 +40,9 @@ Status: experimental. Tested with two checkpoints on one GPU: Mia-AiLab's Qwen4-
 | `exl3rocm/vision_cpu.py` | `EXL3_VISION_CPU=1`: the Qwen3-VL vision tower on the CPU in fp32 (the `vision-64k` / `vision-128k` profiles) |
 | `exl3rocm/dflash.py` | DFlash2 drafter support for Qwen4 (target taps, shared EXL3 head, fp16 residual scaling, host codebooks, W8A16 G128 INT8 `EXL3_DFLASH_INT8=1`, draft-vocab `compute_candidates` `EXL3_DFLASH_DRAFT_VOCAB=1`, zero-clone taps `EXL3_DFLASH_ZERO_CLONE=1`) |
 | `exl3rocm/vision_stream.py` | `EXL3_VISION_STREAM=1`: the vision tower on the GPU with its weights constructed and loaded directly in pinned host memory (`EXL3_VISION_STREAM_HOST_INIT=1`), streamed in block by block per image |
-| `exl3rocm/hisparse_qsa.py` | Qwen4 QSA main K/V in pinned host RAM through vLLM's HiSparse on the AMD/Octave path (the `*-host` profiles, with or without MTP); slim `128`-row per-layer + shared `2048`-row prefill exact ring (`EXL3_HISPARSE_SLIM_RING=1`), shared prefill staging, chunked resident gather, allocator trim, exact-ring reset on request admission (prefix caching); env: `EXL3_HISPARSE_EXACT=0`, `EXL3_HISPARSE_SLIM_RING=0`, `EXL3_HISPARSE_TRIM_MIB`, `EXL3_HISPARSE_PERSISTENT_STAGING=0`, `EXL3_HISPARSE_MEMLOG=N` |
+| `exl3rocm/hisparse_qsa.py` | Qwen4 QSA main K/V in pinned host RAM through vLLM's HiSparse on the AMD/Octave path (the `*-host` profiles, with MTP-1..3 or DFlash2); slim `128`-row per-layer + shared `2048`-row prefill exact ring (`EXL3_HISPARSE_SLIM_RING=1`), shared prefill staging, chunked resident gather, allocator trim, exact-ring reset on request admission (prefix caching); env: `EXL3_HISPARSE_EXACT=0`, `EXL3_HISPARSE_SLIM_RING=0`, `EXL3_HISPARSE_TRIM_MIB`, `EXL3_HISPARSE_PERSISTENT_STAGING=0`, `EXL3_HISPARSE_MEMLOG=N` |
+| `exl3rocm/hisparse_resolver.py`, `exl3rocm/csrc/hisparse_resolver/resolver.hip` | L2-scratch HiSparse residency resolver (`EXL3_HISPARSE_L2_RESOLVER=1`): moves `hash_keys`, `hash_vals`, and `lru_out` out of RDNA4's 64 KiB LDS into `< 0.5 MiB` L2-hot per-request global scratch (LDS drops to 2.3–4.9 KiB), unlocking 256k MTP-3 and DFlash2 `N=5`; JIT-built into `~/.cache/exl3rocm/hisparse_resolver/` |
+| `exl3rocm/phase_temperature.py` | Zero-sync GPU phase-aware sampling (`EXL3_THINK_TEMPERATURE=0.90`, `EXL3_ANSWER_TEMPERATURE=0.6`): raises temperature inside `<think>` and cools after `</think>` |
 | `exl3rocm/octave_exact.py`, `exl3rocm/csrc/octave_exact/` | Octave sparse attention with exact recent/sink rows keyed by logical position (for HiSparse's hot and staged rows): vLLM's `geometry.hip` patched at build time, JIT-built on first use into `~/.cache/exl3rocm` |
 | `exl3rocm/kv_dequant.py` | Triton gather + dequantize of 8-bit and 4-bit KV blocks for prefill attention |
 | `exl3rocm/kv_int4.py` | 4-bit KV cache (`int4_per_token_head`): cache write, decode / MTP-verify attention, prefill |
@@ -55,6 +57,7 @@ Status: experimental. Tested with two checkpoints on one GPU: Mia-AiLab's Qwen4-
 | `tools/run_base_server.sh` | launcher for unquantized models (engine baselines) |
 | `tools/bench_client.py` | single-stream decode benchmark (OpenAI API) |
 | `tools/check_octave_exact.py` | GPU check: the exact-ring kernel and ring store against vLLM's stock Octave sparse kernel |
+| `tools/check_hisparse_resolver.py` | GPU parity & microbenchmark: L2-scratch HiSparse resolver vs stock LDS and CPU reference (MTP-2, MTP-3, DFlash2 `N=5`/`N=7`) |
 | `tools/longctx_bench.py`, `tools/concurrency_bench.py` | long-prompt prefill/decode, concurrent streams |
 | `tools/mem_probe.sh` | start a profile, report KV capacity and peak VRAM under stress |
 | `tools/calib_kv_means.py` | recompute `kv_means.pt` (run inside the image) |
@@ -96,9 +99,12 @@ Common flags: `--max-num-seqs 1 --max-num-batched-tokens 1024 --tokenizer-mode h
 
 | profile | KV flags | spec / mode flags | peak (fdinfo) | decode |
 |---|---|---|---:|---|
-| `vision-mtp2-256k-host` (default) | `octave_k3v4`, `262144`, `629145600` (`fp8` idx) | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6153, streamed vision | 14,450 MiB (**14,290**) | **180.6 tok/s** served (212 code, `bench_client.py`) |
-| `vision-mtp2-128k-host` | `octave_k3v4`, `131072`, `574619648` (`fp8` idx) | as above | 14,410 MiB (**14,176**) | **180.2 tok/s** served (212 code) |
-| `mtp2-128k-host` | `octave_k3v4`, `131072`, `574619648` (`fp8` idx) | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6153 | ~14,410 MiB | ~180 tok/s served (text-only) |
+| `vision-mtp2-256k-host` (default) | `octave_k3v4`, `262144`, `629145600` (`fp8` idx) | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6528, streamed vision | 14,450 MiB (**14,290**) | **180.6 tok/s** served (212 code, `bench_client.py`) |
+| `vision-mtp3-256k-host` | `octave_k3v4`, `262144`, `660602880` (`fp8` idx) | MTP-3, `[1,4]`, HiSparse 2 GiB host + PC, `device_buffer_size` 10880 (L2 resolver), streamed vision | 14,535 MiB (**14,367**) | **174.3 tok/s** served (**230 code** / **211 @ 137k**) |
+| `vision-dflash2-256k-host` | `octave_k3v4`, `262144`, `786432000` (`fp8` idx) | DFlash2 `N=5` INT8, `[1,6]`, HiSparse 2 GiB host + PC, `device_buffer_size` 13056 (L2 resolver), streamed vision | 14,535 MiB (**14,506**) | **157.1 tok/s** served (**222 code** / 180 @ 137k) |
+| `vision-dflash2-128k-host` | `octave_k3v4`, `131072`, `725614592` (`fp8` idx) | as above at 128k | ~14,415 MiB (Unbound **14,820**) | **277 code** / 176 @ 102k (Unbound `2.92 bpw`) |
+| `vision-mtp2-128k-host` | `octave_k3v4`, `131072`, `574619648` (`fp8` idx) | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6528, streamed vision | 14,410 MiB (**14,176**) | **180.2 tok/s** served (212 code) |
+| `mtp2-128k-host` | `octave_k3v4`, `131072`, `574619648` (`fp8` idx) | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6528 | ~14,410 MiB | ~180 tok/s served (text-only) |
 | `256k-host` | `octave_k3v4`, `262144`, `566231040` (`fp8` idx) | `--enable-prefix-caching`, HiSparse 2 GiB host, `[1]` | ~14,430 MiB | **129.3 tok/s** (short) |
 | `mtp3-64k` | `octave_k3v4`, `65536`, `629145600` | MTP-3, `[1,4]` | 14,861 MiB | **208.7 tok/s** offline (255 code / 269 math) |
 | `mtp2-64k` | `octave_k3v4`, `65536`, `629145600` | MTP-2, `[1,3]` | 14,860 MiB | **208.1 tok/s** offline (239 code / 245 math) |
@@ -108,10 +114,12 @@ Common flags: `--max-num-seqs 1 --max-num-batched-tokens 1024 --tokenizer-mode h
 | `64k` | `octave_k3v4`, `65536`, `503316480` | plain GPU-only, `[1]` | ~14,270 MiB | **137.6 tok/s** offline |
 | `fp8-48k` | `fp8`, `49152`, `704643072` | plain GPU-only, `[1]` | ~14,385 MiB | 8-bit KV alternative |
 
-HiSparse with MTP: the residency resolver needs `4 * (2 * (rows * 2,051 + 1) + 3 * ceil(ring / 32) + 7) + 2 * ring`
-bytes of LDS per block (`rows` = decode query length, `ring` = `hisparse_config.device_buffer_size`). MTP-2 (3 rows)
-fits 64 KiB only at `ring` <= 6,153 (63,882 bytes); MTP-3 (4 rows) needs 65,682 bytes even at `ring` = 1, so there is
-no MTP-3 host profile.
+HiSparse with MTP-3 & DFlash2: stock vLLM's residency resolver needs `4 * (2 * (rows * 2,051 + 1) + 3 * ceil(ring / 32) + 7) + 2 * ring`
+bytes of LDS per block (`rows` = decode query length, `ring` = `hisparse_config.device_buffer_size`), which on 64 KiB
+RDNA4 caps Qwen4 at MTP-2 (`ring <= 6,153`). `exl3rocm/hisparse_resolver.py` (`EXL3_HISPARSE_L2_RESOLVER=1`) replaces
+it with `csrc/hisparse_resolver/resolver.hip`, moving `hash_keys`, `hash_vals`, and `lru_out` to `< 0.5 MiB` L2-hot
+global scratch (LDS drops to 2.3–4.9 KiB) and unlocking `vision-mtp3-256k-host` (`ring=10,880`) and
+`vision-dflash2-256k-host` / `vision-dflash2-128k-host` (`ring=13,056`).
 
 `serve-qwen4.sh --list` shows every profile, including `mtp1-64k`, `mtp1-128k-host`, `128k`, `160k`, `2x64k-host`, and `vision-*`.
 
