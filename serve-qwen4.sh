@@ -2,10 +2,10 @@
 # Serve Qwen4-35B-A3B (EXL3, Mia-AiLab 16 GB quant rev 550992c5 + Qwen's 2026-12-07 MTP head, see README step 2)
 # with vLLM main and the exl3rocm plugin on a 16 GB gfx1201 card.
 #
-#   ./serve-qwen4.sh                  = vision-mtp2-256k-host: 256k context, images, MTP-2 (~181 tok/s served),
-#                                       attention K/V in 2 GiB of pinned host RAM (vLLM HiSparse + FP8 indexer),
-#                                       prefix caching (fast follow-up turns), streamed GPU vision tower [default]
-#   ./serve-qwen4.sh vision-mtp3-256k-host    256k + images + MTP-3 (uses L2-scratch HiSparse resolver)
+#   ./serve-qwen4.sh                  = vision-mtp3-256k-host: 256k context, images, MTP-3 (230-251 tok/s code,
+#                                       L2-scratch HiSparse resolver), attention K/V in 2 GiB of pinned host RAM
+#                                       (vLLM HiSparse + FP8 indexer), prefix caching, streamed GPU vision [default]
+#   ./serve-qwen4.sh vision-mtp2-256k-host   256k + images + MTP-2 (~181 tok/s served, +85 MiB extra desktop headroom)
 #   ./serve-qwen4.sh vision-dflash2-256k-host 256k + images + DFlash2 N=5 INT8 (uses L2-scratch HiSparse resolver)
 #   ./serve-qwen4.sh vision-dflash2-128k-host 128k + images + DFlash2 N=5 INT8 (extra desktop VRAM headroom)
 #   ./serve-qwen4.sh vision-mtp2-128k-host   the same at 128k context (~114 MiB lower fdinfo peak)
@@ -34,9 +34,11 @@
 # Overrides: MODEL_DIR (default ~/models/qwen4-35b-a3b-exl3-16gb), DFLASH_DIR (default ~/models/qwen4-35b-a3b-dflash2),
 # EXL3_EXT_DIR (default ~/models/exl3ext-main), VENV (default <repo>/.venv-vllm), EXL3_LOG_FILE (default
 # ~/.cache/vllm-main-exl3/serve.log; set to "" or 0 to disable), EXL3_THINK_TEMPERATURE (default 0.90; 0 to disable),
-# EXL3_ANSWER_TEMPERATURE (default 0.6; "auto" for checkpoint default). Keep models on uncompressed storage.
+# EXL3_ANSWER_TEMPERATURE (default 0.6; "auto" for checkpoint default). Put persistent local overrides in a
+# gitignored .env.local beside this script. Keep models on uncompressed storage.
 set -euo pipefail
 HERE=$(dirname "$(realpath "$0")")
+[ -f "$HERE/.env.local" ] && source "$HERE/.env.local"
 
 # ------------------------------------------------------------------------------------------------------------
 # Profiles. One line each:
@@ -64,10 +66,11 @@ HERE=$(dirname "$(realpath "$0")")
 # Profiles not re-measured after the 2026-12-09 VRAM pass now peak ~200-350 MiB lower than listed (host-init
 # streamed vision, elided HiSparse Octave shadow tables, slim exact ring, RDNA4 Triton top-k/top-p & HiSparse
 # sort, packed FP8 indexer, PyTorch hipBLASLt prefill GEMMs, shared MoE Wbuf, RECON_SLICE_N=8192, patch 0012).
-#   vision-mtp2-256k-host 14,448 MiB  258k needle 5/5 (181 s prefill) + 2 cached follow-ups (1.8-2.0 s), 640x480
-#                         image (0.8-0.9 s), sampled + greedy, 2026-12-09 server; fdinfo 14,290; 180.6 tok/s served
 #   vision-mtp3-256k-host 14,533 MiB  137k needle PASS (85.2 s, 211.1 tok/s decode) + cached follow-up (2.25 s),
 #                         2026-12-10 server (L2 resolver 278 KiB / 4.1 KiB LDS); KFD 14,367; 229.5 code / 174.3 med
+#                         (Unbound 2.92 bpw: KFD 14,841 / 14,786 server peak; 250.6 code / 180.4 explain / 143.8 story)
+#   vision-mtp2-256k-host 14,448 MiB  258k needle 5/5 (181 s prefill) + 2 cached follow-ups (1.8-2.0 s), 640x480
+#                         image (0.8-0.9 s), sampled + greedy, 2026-12-09 server; fdinfo 14,290; 180.6 tok/s served
 #   vision-dflash2-256k-host 14,531 MiB 137k needle PASS (83.0 s, 180.4 tok/s decode) + cached follow-up (0.81 s),
 #                         2026-12-10 server (L2 resolver 410 KiB / 4.9 KiB LDS); KFD 14,506; 221.5 code / 157.1 med
 #   vision-dflash2-128k-host ~14,415 MiB (14,821 MiB / KFD 14,820 on Unbound 2.92 bpw: 277.0 code / 163.1 explain,
@@ -84,8 +87,8 @@ HERE=$(dirname "$(realpath "$0")")
 #   dflash2-n7-16k   14,857 MiB  174.1 tok/s offline (17.59 ms/step; 260 code / 288 math; 12.37 GiB weights)
 # The headroom check allows the desktop 15,900 MiB minus the peak (card total 16,304 MiB).
 PROFILES=(
-  "vision-mtp2-256k-host    | 262144 |  629145600 | 14450 | octave_k3v4 | 0 | visionmtp2host2"
   "vision-mtp3-256k-host    | 262144 |  660602880 | 14535 | octave_k3v4 | 0 | visionmtp3host2"
+  "vision-mtp2-256k-host    | 262144 |  629145600 | 14450 | octave_k3v4 | 0 | visionmtp2host2"
   "vision-dflash2-256k-host | 262144 |  786432000 | 14535 | octave_k3v4 | 0 | visiondflash5host2"
   "vision-dflash2-128k-host | 131072 |  725614592 | 14415 | octave_k3v4 | 0 | visiondflash5host2"
   "vision-mtp2-128k-host    | 131072 |  574619648 | 14410 | octave_k3v4 | 0 | visionmtp2host2"
@@ -108,9 +111,9 @@ PROFILES=(
   "vision-128k      | 131072 |  943718400 | 14830 | octave_k3v4 | 0 | visioncpu"
   "fp8-48k          |  49152 |  704643072 | 14385 | fp8         | 0 | text"
 )
-# Full 256k + vision + MTP-2 + prefix caching now peaks at 14,290 MiB fdinfo (14,448 MiB server_own), leaving
-# ~1,450 MiB for the desktop (~1,610 MiB against fdinfo) — lower than the previous 128k default.
-DEFAULT_PROFILE=vision-mtp2-256k-host
+# Full 256k + vision + MTP-3 + prefix caching (L2-scratch HiSparse resolver) peaks at 14,367 MiB KFD
+# (14,533 MiB server_own), leaving ~1,365 MiB for the desktop (~1,533 MiB against KFD).
+DEFAULT_PROFILE=${DEFAULT_PROFILE:-vision-mtp3-256k-host}
 VRAM_LIMIT_MIB=15900
 CAPTURE_1='{"cudagraph_capture_sizes":[1]}'
 CAPTURE_12='{"cudagraph_capture_sizes":[1,2]}'

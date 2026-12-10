@@ -99,8 +99,8 @@ Common flags: `--max-num-seqs 1 --max-num-batched-tokens 1024 --tokenizer-mode h
 
 | profile | KV flags | spec / mode flags | peak (fdinfo) | decode |
 |---|---|---|---:|---|
-| `vision-mtp2-256k-host` (default) | `octave_k3v4`, `262144`, `629145600` (`fp8` idx) | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6528, streamed vision | 14,450 MiB (**14,290**) | **180.6 tok/s** served (212 code, `bench_client.py`) |
-| `vision-mtp3-256k-host` | `octave_k3v4`, `262144`, `660602880` (`fp8` idx) | MTP-3, `[1,4]`, HiSparse 2 GiB host + PC, `device_buffer_size` 10880 (L2 resolver), streamed vision | 14,535 MiB (**14,367**) | **174.3 tok/s** served (**230 code** / **211 @ 137k**) |
+| `vision-mtp3-256k-host` (default) | `octave_k3v4`, `262144`, `660602880` (`fp8` idx) | MTP-3, `[1,4]`, HiSparse 2 GiB host + PC, `device_buffer_size` 10880 (L2 resolver), streamed vision | 14,535 MiB (**14,367**; Unbound **14,841**) | **174–180 med** (**230–251 code** / **211 @ 137k**) |
+| `vision-mtp2-256k-host` | `octave_k3v4`, `262144`, `629145600` (`fp8` idx) | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6528, streamed vision | 14,450 MiB (**14,290**) | **180.6 tok/s** served (212 code, `bench_client.py`) |
 | `vision-dflash2-256k-host` | `octave_k3v4`, `262144`, `786432000` (`fp8` idx) | DFlash2 `N=5` INT8, `[1,6]`, HiSparse 2 GiB host + PC, `device_buffer_size` 13056 (L2 resolver), streamed vision | 14,535 MiB (**14,506**) | **157.1 tok/s** served (**222 code** / 180 @ 137k) |
 | `vision-dflash2-128k-host` | `octave_k3v4`, `131072`, `725614592` (`fp8` idx) | as above at 128k | ~14,415 MiB (Unbound **14,820**) | **277 code** / 176 @ 102k (Unbound `2.92 bpw`) |
 | `vision-mtp2-128k-host` | `octave_k3v4`, `131072`, `574619648` (`fp8` idx) | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6528, streamed vision | 14,410 MiB (**14,176**) | **180.2 tok/s** served (212 code) |
