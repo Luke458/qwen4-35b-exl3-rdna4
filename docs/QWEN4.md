@@ -1070,9 +1070,13 @@ Findings:
 - The kernel is now bound by the trellis decode, not memory. Without weight loads, gate+up at `T=8` goes from 48.4 to
   46.8 µs; without the mcg decode (~41 VALU per 16x16 tile) it goes to 28.1 µs. Layouts from 4 to 8 warps and
   180-230 VGPRs were all within 10%.
-- Our DFlash2 drafter has block size 8, so one request verifies at most 8 rows. A 16-row flat verify like
-  TensorFold's needs a 16-block drafter. At 16 GB the per-request speculative state (~0.7 GiB at `N=7`) limits
-  concurrent speculative requests to small `N`.
+- Our DFlash2 drafter (RadixArk's, the one TensorFold uses too) has block size 8, so DFlash2 alone verifies at most
+  8 rows per request. TensorFold fills rows 9-16 with prompt copies: when the last 8 tokens match earlier context,
+  the tokens that followed are appended, and a copy takes the whole window only if its first token equals the
+  drafter's first draft. vLLM main runs one draft method per engine, so this would need a hybrid proposer in the
+  plugin. Each draft slot also reserves 60 MiB of fp32 GDN state per request (30 layers x 32 heads x 128 x 128),
+  ~0.5 GiB more at `N=15` than at `N=7`; vLLM's ReplaySSM, which drops those slots, does not cover GDN speculative
+  decoding. At 16 GB this per-request state also limits concurrent speculative requests to small `N`.
 
 ## Open issues
 
