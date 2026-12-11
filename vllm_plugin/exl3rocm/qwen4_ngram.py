@@ -47,6 +47,8 @@ import torch
 
 # EXL3_PLE_HOST_UNIQUE=0: dedup each step's n-gram ids with torch.unique on the GPU (the old path)
 _HOST_UNIQUE = os.environ.get("EXL3_PLE_HOST_UNIQUE", "1") != "0"
+# EXL3_PLE_PREFETCH=0: gathers fault their cold rows in one at a time (ShardedRowSource._prefetch)
+_PREFETCH = os.environ.get("EXL3_PLE_PREFETCH", "1") != "0"
 
 ENV_ENABLE = "EXL3_PLE_MMAP"
 
@@ -133,6 +135,17 @@ class ShardedRowSource:
         self._run_files = run_files
         self._run_bounds = torch.tensor(run_starts[1:], dtype=torch.int64)
         self.threads = min(16, os.cpu_count() or 4)
+        self._fds = [os.open(p, os.O_RDONLY) for p in files] if _PREFETCH else []
+
+    def _prefetch(self, byte: torch.Tensor, cuts: list[int]) -> None:
+        """Queue every row of a gather on the disk at once (async readahead) before reading any of them, so
+        cold rows cost one disk latency instead of one each. Cold gathers: 96 rows (a DFlash2 N=5 verify step)
+        12.8 -> 1.8 ms, 16k rows (a 1,024-token prefill chunk) 521 -> 187 ms. Warm rows add ~0.6 us each."""
+        rb, adv, willneed = self.row_bytes, os.posix_fadvise, os.POSIX_FADV_WILLNEED
+        for r, f in enumerate(self._run_files):
+            fd = self._fds[f]
+            for b in byte[cuts[r]:cuts[r + 1]].tolist():
+                adv(fd, b, rb, willneed)
 
     def gather_sorted(self, uids: torch.Tensor, out: torch.Tensor) -> None:
         """uids: sorted, unique, contiguous int64 CPU. out: contiguous uint8 [>= U, row_bytes] CPU."""
@@ -144,6 +157,8 @@ class ShardedRowSource:
         shard = uids // self.shard_rows
         byte = self._shard_base[shard] + (uids - shard * self.shard_rows) * self.row_bytes
         cuts = [0] + torch.searchsorted(uids, self._run_bounds).tolist() + [U]
+        if self._fds:
+            self._prefetch(byte, cuts)
         # vLLM workers usually run torch with 1 intra-op thread. For prefill-sized gathers, raise it
         # for the gather only: index_select's parallel_for then keeps many cold page faults in flight
         # (cold rows ~4x faster than 1 thread) and warm 65k-row gathers take ~1 ms instead of ~3 ms

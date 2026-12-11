@@ -95,6 +95,25 @@ in the page cache, which the kernel can reclaim, and nothing is pinned. If the p
 pinned class refuses to load rather than pin 38 GiB. `EXL3_PLE_MMAP=0` turns the page-cache table off, and
 `EXL3_ALLOW_PINNED_PLE=1` then lets vLLM's pinned class load.
 
+**Cold n-gram rows (2026-12-11).** New text hashes to n-gram rows that have never been read, and a DFlash2 draft
+that gets rejected makes new ones every step. Each such row was a separate 4 KiB page fault, served from the NVMe
+one at a time (~100 µs each). With the shards evicted from the page cache, DFlash2 N=5 ran at 113.6 tok/s instead
+of 197.4: a verify step gathers ~96 rows, which took 12.8 ms. This was the "bimodal" DFlash2 speed of earlier runs
+(77-184 tok/s with identical settings): the first run over new prompts was slow and repeats were fast. Before it
+reads any row, the gather now calls `posix_fadvise(WILLNEED)` for every row, so the disk gets them all at once
+(`ShardedRowSource._prefetch`, `EXL3_PLE_PREFETCH=0` to disable):
+
+| cold gather | before | after |
+|---|---:|---:|
+| 96 rows (one DFlash2 N=5 step), CPU only | 12.8 ms | 1.8 ms |
+| 16k rows (one 1,024-token prefill chunk), CPU only | 521 ms | 187 ms |
+| DFlash2 N=5 decode, offline 6-prompt bench | 113.6 tok/s | 182.8 tok/s |
+| 3,510-token prefill, first pass | 1,005 tok/s | 1,380 tok/s |
+
+Warm runs are unchanged (DFlash2 197.4 -> 197.2 tok/s; prefill 1,647 -> 1,630 tok/s), at ~0.6 µs per warm row.
+Benchmarks that repeat their prompts run warm, so they overstate speed on new text; check page-cache residency
+of the n-gram shards (`mincore`) before comparing runs.
+
 **Host input embedding** (`HostEmbeddingMethod` in `plugin.py`). The fp16 embedding table (0.95 GiB) lives in
 pinned host memory and the GPU reads it through a UVA view, the way exllamav3 keeps it on the host. A step reads
 only its tokens' rows over PCIe (4 KiB each) without a host sync, and the view's address is fixed, so the lookup
