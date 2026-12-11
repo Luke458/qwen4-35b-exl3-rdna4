@@ -1,0 +1,531 @@
+diff --git a/exllamav3/exllamav3_ext/bindings.cpp b/exllamav3/exllamav3_ext/bindings.cpp
+index e797a29..f1bd6da 100644
+--- a/exllamav3/exllamav3_ext/bindings.cpp
++++ b/exllamav3/exllamav3_ext/bindings.cpp
+@@ -171,6 +171,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+     m.attr("EXL3_GEMV_MR_FUSED_HETERO") = true;
+     m.def("exl3_mgemv_dedup", &exl3_mgemv_dedup, "exl3_mgemv_dedup");
+     m.def("exl3_mgemv_dedup_shared_supported", &exl3_mgemv_dedup_shared_supported, "exl3_mgemv_dedup_shared_supported");
++    m.def("exl3_mgemv_dedup_shared_max_t", &exl3_mgemv_dedup_shared_max_t, "exl3_mgemv_dedup_shared_max_t");
+     m.def("exl3_mgemv_dedup_shared", &exl3_mgemv_dedup_shared, "exl3_mgemv_dedup_shared");
+ #endif
+     m.def("exl3_gemm_num_kernel_shapes", &exl3_gemm_num_kernel_shapes, "exl3_gemm_num_kernel_shapes");
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemv_mr.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemv_mr.cuh
+index a6447bd..099ca4c 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemv_mr.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemv_mr.cuh
+@@ -83,6 +83,7 @@ bool exl3_mgemv_dedup
+ // fuses input Hadamard (LDS) + SiLU-mul (when act=true) + output Hadamard (completion counters)
+ // and runs the shared expert alongside the deduplicated routed experts in 2 launches total.
+ bool exl3_mgemv_dedup_shared_supported(int k, int n, int K_r, int K_s, bool mcg, bool mul1);
++int exl3_mgemv_dedup_shared_max_t(int hidden, int intermediate);
+ 
+ bool exl3_mgemv_dedup_shared
+ (
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip b/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip
+index 5b8d8fb..dc275ad 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip
+@@ -1460,6 +1460,16 @@ __device__ __forceinline__ void exl3_dedup_warp_reduce
+     }
+ }
+ 
++typedef _Float16 exl3_wm_h8 __attribute__((ext_vector_type(8)));
++typedef float exl3_wm_f8 __attribute__((ext_vector_type(8)));
++typedef uint32_t exl3_wm_u4 __attribute__((ext_vector_type(4)));
++
++#if defined(__gfx1200__) || defined(__gfx1201__)
++#define EXL3_DEDUP_WMMA 1
++#else
++#define EXL3_DEDUP_WMMA 0
++#endif
++
+ template <int bits, int cb, int MR>
+ __device__ __forceinline__ void exl3_dedup_dot_chunk_lds_mr
+ (
+@@ -2057,6 +2067,431 @@ void exl3_mgemv_dedup_shared_kernel(const Exl3MoeDedupSharedArgs p)
+     }
+ }
+ 
++// =============================================================================
++// Segment MoE GEMV (default; EXL3_MOE_SEG=0 disables): exl3_mgemv_dedup_shared's work for 2 <= T <= 16 tokens with
++// one block per (matrix, 128-column segment).
++// The kernel above gives every 16-column tile its own block, so each block re-reads and re-rotates all of its rows'
++// inputs (32 times per gate/up matrix) and its output Hadamard needs completion counters; at T = 8 that overhead
++// alone (~19 us of a 49 us gate+up) is more than the weights' DRAM time.
++// Here the block's W warps are 8 / NT column groups (NT tiles of 16 columns each) times KS = W * NT / 8 K slices. A
++// warp rotates each 128-element chunk of its K slice once for its NT column tiles (the warps of one slice each keep
++// their own copy: no barrier in the K loop), streams the tiles through a two-group register ring (the next chunk's
++// first group is in flight while a chunk is rotated), and the block sums the slices' partials and rotates the
++// outputs in LDS.
++// Products: fdot2 (4 VALU per row per tile) up to 4 rows, gfx12 WMMA from 5 (one per tile, but it costs ~16 VALU
++// slots on gfx1201 and does not overlap other VALU work, plus 8 selects and 4 ds_bpermute to regroup the operand).
++// WMMA operand layout (measured on gfx1201): lane l holds A[l%16][8(l/16) + i] and B[8(l/16) + i][l%16]; D lane l slot
++// i is D[i + 8(l/16)][l%16]. dq_dispatch leaves lane s = 4c + j holding columns c (frag0) and 8 + c (frag1) at k
++// {2j, 2j+1 | 2j+8, 2j+9}. Four ds_bpermute regroup them per column: even-j lanes offer the low column through R_a and
++// the high one through R_b, odd-j lanes the reverse, so a target reads R_a from one source and R_b from the other and
++// swaps the pair for columns 8-15. The K axis of lane half h runs over k {4h..4h+3, 4h+8..4h+11}; A is read the same
++// way. Rows >= cnt read row 0 and are never stored.
++// The accumulation order differs from the dedup kernel: outputs agree with it to fp16 rounding, not bitwise.
++// =============================================================================
++
++#define EXL3_SEG_APAD 136   // LDS row stride (halves) of a rotated chunk: 68 dwords, WMMA A reads of 16 rows hit distinct banks
++
++// One warp's K range [kt0, kt0 + 8 * nch) against column tiles tn0..tn0+NT-1. MODE 0: WMMA (acc[t] is the D fragment
++// of tile t), MODE 1/2/4: fdot2 over rows 0..MODE-1 (acc[t][2r] column c, acc[t][2r+1] column 8+c, partial over lane
++// 4c+j's k subset). rotate(ci) writes chunk ci of the range, all cnt rows, to sa (row r at sa + r * EXL3_SEG_APAD).
++template <int bits, int NT, int MODE, typename Rot>
++__device__ __forceinline__ void exl3_seg_kloop
++(
++    const uint16_t* __restrict__ B,
++    const int n_tiles,
++    const int tn0,
++    const int kt0,
++    const int nch,
++    const half* sa,
++    const int cnt,
++    const int lane,
++    Rot&& rotate,
++    exl3_wm_f8 (&acc)[NT]
++)
++{
++#if EXL3_DEDUP_WMMA
++    constexpr int cb = 1;
++    constexpr int NW = (bits <= 4) ? 2 : (bits == 7 ? 8 : 4);   // trellis words per lane per tile
++    constexpr int G = 16 / NW;                                  // tiles per ring group (16 words per lane)
++    constexpr int IK = 16 / NT;                                 // k-tiles per iteration (16 tiles)
++    constexpr int GPI = 16 / G;                                 // groups per iteration (even)
++    constexpr int IPC = 8 / IK;                                 // iterations per 128-element chunk
++    constexpr uint32_t tile_bytes = 16u * bits * 2u;
++    const __amdgpu_buffer_rsrc_t rsrc = exl3_make_rsrc(B);
++
++    const int h = lane >> 4;
++    const int n = lane & 15;
++    const bool hi = n >= 8;
++    const int src0 = 4 * (n & 7) + 2 * h;
++    const int addr_a = (hi ? src0 + 1 : src0) * 4;
++    const int addr_b = (hi ? src0 : src0 + 1) * 4;
++    const bool even = (lane & 1) == 0;
++    const half* arow = sa + (cnt > n ? n : 0) * EXL3_SEG_APAD + 4 * h;
++    const half* frow = sa + 2 * (lane & 3);
++
++    uint32_t ra[16], rb[16];
++    auto load = [&](const int ktb, const int i, uint32_t* dst)   // group i of the iteration at k-tile ktb
++    {
++        #pragma unroll
++        for (int u = 0; u < G; ++u)
++        {
++            const int q = i * G + u;
++            Exl3BufWords b { rsrc, ((uint32_t) (ktb + q / NT) * (uint32_t) n_tiles + (uint32_t) (tn0 + q % NT)) * tile_bytes };
++            int c = 0;
++            FragB f0, f1;
++            dq_dispatch<bits, cb>(Exl3WordRec { b, dst + u * NW, &c }, lane << 3, f0, f1);
++        }
++    };
++
++    exl3_wm_u4 aq = {};
++    half2 fa[4][2];
++    const int nit = nch * IPC;
++    load(kt0, 0, ra);
++    for (int it = 0; it < nit; ++it)
++    {
++        if (it % IPC == 0)
++        {
++            __asm__ volatile("" ::: "memory");
++            rotate(it / IPC);
++            __asm__ volatile("" ::: "memory");
++        }
++        const int ktb = kt0 + IK * it;
++        #pragma unroll
++        for (int i = 0; i < GPI; ++i)
++        {
++            uint32_t* cur = (i & 1) ? rb : ra;
++            uint32_t* nxt = (i & 1) ? ra : rb;
++            if (i + 1 < GPI) load(ktb, i + 1, nxt);
++            else if (it + 1 < nit) load(ktb + IK, 0, nxt);
++            #pragma unroll
++            for (int u = 0; u < G; ++u)
++            {
++                const int q = i * G + u;
++                const int t = q % NT;
++                if (t == 0)
++                {
++                    const int ko = ((IK * it + q / NT) & 7) * 16;
++                    if constexpr (MODE == 0)
++                    {
++                        const uint2 alo = *reinterpret_cast<const uint2*>(arow + ko);
++                        const uint2 ahi = *reinterpret_cast<const uint2*>(arow + ko + 8);
++                        aq[0] = alo.x; aq[1] = alo.y; aq[2] = ahi.x; aq[3] = ahi.y;
++                    }
++                    else
++                    {
++                        #pragma unroll
++                        for (int r = 0; r < MODE; ++r)
++                        {
++                            const half2* a2 = reinterpret_cast<const half2*>(frow + r * EXL3_SEG_APAD + ko);
++                            fa[r][0] = a2[0];
++                            fa[r][1] = a2[4];
++                        }
++                    }
++                }
++                int c = 0;
++                FragB f0, f1;
++                dq_dispatch<bits, cb>(Exl3WordSeq { cur + u * NW, &c }, lane << 3, f0, f1);
++                if constexpr (MODE == 0)
++                {
++                    const int f00 = __builtin_bit_cast(int, f0[0]), f01 = __builtin_bit_cast(int, f0[1]);
++                    const int f10 = __builtin_bit_cast(int, f1[0]), f11 = __builtin_bit_cast(int, f1[1]);
++                    const int va0 = __builtin_amdgcn_ds_bpermute(addr_a, even ? f00 : f10);
++                    const int vb0 = __builtin_amdgcn_ds_bpermute(addr_b, even ? f10 : f00);
++                    const int va1 = __builtin_amdgcn_ds_bpermute(addr_a, even ? f01 : f11);
++                    const int vb1 = __builtin_amdgcn_ds_bpermute(addr_b, even ? f11 : f01);
++                    exl3_wm_u4 bq;
++                    bq[0] = (uint32_t) (hi ? vb0 : va0);
++                    bq[1] = (uint32_t) (hi ? va0 : vb0);
++                    bq[2] = (uint32_t) (hi ? vb1 : va1);
++                    bq[3] = (uint32_t) (hi ? va1 : vb1);
++                    acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(__builtin_bit_cast(exl3_wm_h8, aq),
++                                                                              __builtin_bit_cast(exl3_wm_h8, bq), acc[t]);
++                }
++                else
++                {
++                    #pragma unroll
++                    for (int r = 0; r < MODE; ++r)
++                    {
++                        float x = acc[t][2 * r], z = acc[t][2 * r + 1];
++                        x = __builtin_amdgcn_fdot2(fa[r][0], f0[0], x, false);
++                        x = __builtin_amdgcn_fdot2(fa[r][1], f0[1], x, false);
++                        z = __builtin_amdgcn_fdot2(fa[r][0], f1[0], z, false);
++                        z = __builtin_amdgcn_fdot2(fa[r][1], f1[1], z, false);
++                        acc[t][2 * r] = x;
++                        acc[t][2 * r + 1] = z;
++                    }
++                }
++            }
++        }
++    }
++#endif
++}
++
++template <int bits_r, int bits_s, bool ACT, int W, int NT>
++__global__
++__launch_bounds__(W * 32)
++__attribute__((amdgpu_flat_work_group_size(W * 32, W * 32)))
++void exl3_moe_seg_kernel(const Exl3MoeDedupSharedArgs p)
++{
++#if EXL3_DEDUP_WMMA
++    constexpr int NG = 8 / NT;   // column groups
++    constexpr int KS = W / NG;   // K slices
++    constexpr float rs = 0.088388347648f;
++    const int y = blockIdx.y;
++    const int seg = blockIdx.x;
++    const bool is_shared = y < p.n_s;
++
++    int cnt;
++    int u = 0;
++    bool is_up = false;
++    if (is_shared)
++    {
++        cnt = p.T;
++    }
++    else
++    {
++        const int r_y = y - p.n_s;
++        is_up = (!ACT) && (r_y >= p.S);
++        u = is_up ? (r_y - p.S) : r_y;
++        cnt = __builtin_amdgcn_readfirstlane(p.u_cnt[u]);
++        if (cnt <= 0) return;
++    }
++
++    const int warp_id = __builtin_amdgcn_readfirstlane(threadIdx.x / 32);
++    const int lane = threadIdx.x % 32;
++    const int n_tiles = p.size_n / 16;
++    const int nh = warp_id % NG;
++    const int ks = warp_id / NG;
++
++    const uint16_t* B;
++    const half* suh;
++    const half* svh;
++    if (is_shared)
++    {
++        B   = (const uint16_t*) p.B_s[y];
++        suh = (const half*) p.suh_s[y];
++        svh = (const half*) p.svh_s[y];
++    }
++    else
++    {
++        const int64_t mat_idx = p.u_exp[u] + (is_up ? p.E_stride : 0);
++        B   = (const uint16_t*) p.B_r[mat_idx];
++        suh = (const half*) p.suh_r[mat_idx];
++        svh = (const half*) p.svh_r[mat_idx];
++    }
++
++    // Input row of matrix row r (xrow): gate/up reads token rows of A (routed: slot / top_k, top_k a power of 2),
++    // down the gate half of its activation at xrow and the up half at xrow + (shared: T, routed: S)
++    const int tk_shift = __builtin_ctz((unsigned) p.top_k);
++    auto xrow = [&](const int r) -> int
++    {
++        if (is_shared) return r;
++        const int raw = __builtin_amdgcn_readfirstlane(p.u_slot[u * p.T + r]);
++        return ACT ? raw : (raw >> tk_shift);
++    };
++    const half* Ag = ACT ? (is_shared ? p.A_s : p.A) : p.A;
++    const half* Au = ACT ? (is_shared ? p.A_s + (int64_t) p.T * p.size_k : p.A + (int64_t) p.S * p.size_k) : p.A;
++
++    extern __shared__ __align__(16) char seg_smem[];
++    half* sa = (half*) seg_smem + (size_t) warp_id * p.T * EXL3_SEG_APAD;
++    float* red = (float*) seg_smem;   // [KS][T][128] partial sums, after the K loop
++
++    const int nch = p.size_k / (128 * KS);
++    const int kc0 = ks * nch;
++    const int kt0 = kc0 * 8;
++    const int tn0 = seg * 8 + nh * NT;
++
++    auto rot = [&](const int ci)
++    {
++        const int k_off = (kc0 + ci) * 128;
++        const half4 sc = ((const half4*) (suh + k_off))[lane];
++        constexpr int RB = 4;
++        #pragma unroll 1
++        for (int r0 = 0; r0 < cnt; r0 += RB)
++        {
++            half4 v[RB];
++            if constexpr (ACT)
++            {
++                half4 vg[RB], vu[RB];
++                #pragma unroll
++                for (int q = 0; q < RB; ++q)
++                    if (r0 + q < cnt)
++                    {
++                        const int64_t o = (int64_t) xrow(r0 + q) * p.size_k + k_off;
++                        vg[q] = ((const half4*) (Ag + o))[lane];
++                        vu[q] = ((const half4*) (Au + o))[lane];
++                    }
++                #pragma unroll
++                for (int q = 0; q < RB; ++q)
++                    if (r0 + q < cnt)
++                    {
++                        if (is_shared)
++                        {
++                            v[q].x = exl3_dedup_act_shared(vg[q].x, vu[q].x);
++                            v[q].y = exl3_dedup_act_shared(vg[q].y, vu[q].y);
++                        }
++                        else
++                        {
++                            v[q].x = exl3_dedup_act_routed(vg[q].x, vu[q].x, p.act_limit);
++                            v[q].y = exl3_dedup_act_routed(vg[q].y, vu[q].y, p.act_limit);
++                        }
++                    }
++            }
++            else
++            {
++                #pragma unroll
++                for (int q = 0; q < RB; ++q)
++                    if (r0 + q < cnt)
++                        v[q] = ((const half4*) (Ag + (int64_t) xrow(r0 + q) * p.size_k + k_off))[lane];
++            }
++            #pragma unroll
++            for (int q = 0; q < RB; ++q)
++                if (r0 + q < cnt)
++                    exl3_had_r_128_vals(v[q], sc, sa + (r0 + q) * EXL3_SEG_APAD, lane, rs);
++        }
++    };
++
++    exl3_wm_f8 acc[NT];
++    #pragma unroll
++    for (int t = 0; t < NT; ++t) acc[t] = exl3_wm_f8 {};
++
++    if (is_shared)
++    {
++        if (cnt <= 2)      exl3_seg_kloop<bits_s, NT, 2>(B, n_tiles, tn0, kt0, nch, sa, cnt, lane, rot, acc);
++        else if (cnt <= 4) exl3_seg_kloop<bits_s, NT, 4>(B, n_tiles, tn0, kt0, nch, sa, cnt, lane, rot, acc);
++        else               exl3_seg_kloop<bits_s, NT, 0>(B, n_tiles, tn0, kt0, nch, sa, cnt, lane, rot, acc);
++    }
++    else
++    {
++        if (cnt == 1)      exl3_seg_kloop<bits_r, NT, 1>(B, n_tiles, tn0, kt0, nch, sa, cnt, lane, rot, acc);
++        else if (cnt == 2) exl3_seg_kloop<bits_r, NT, 2>(B, n_tiles, tn0, kt0, nch, sa, cnt, lane, rot, acc);
++        else if (cnt <= 4) exl3_seg_kloop<bits_r, NT, 4>(B, n_tiles, tn0, kt0, nch, sa, cnt, lane, rot, acc);
++        else               exl3_seg_kloop<bits_r, NT, 0>(B, n_tiles, tn0, kt0, nch, sa, cnt, lane, rot, acc);
++    }
++
++    // Partials to red[ks][r][128] (overlaps the A chunks: every warp is past its last A read first)
++    __syncthreads();
++    if (cnt > 4)
++    {
++        // WMMA D: lane (h, n) slot i is row i + 8h, column n of tile t
++        const int h = lane >> 4;
++        const int n = lane & 15;
++        float* dst = red + ((size_t) ks * p.T + 8 * h) * 128 + nh * NT * 16 + n;
++        #pragma unroll
++        for (int i = 0; i < 8; ++i)
++            if (i + 8 * h < cnt)
++            {
++                #pragma unroll
++                for (int t = 0; t < NT; ++t) dst[i * 128 + t * 16] = acc[t][i];
++            }
++    }
++    else
++    {
++        // fdot2: sum the 4 k subsets of lanes 4c..4c+3; lane 4c then holds columns c and 8 + c
++        #pragma unroll
++        for (int r = 0; r < 4; ++r)
++            if (r < cnt)
++            {
++                float* dst = red + ((size_t) ks * p.T + r) * 128 + nh * NT * 16 + (lane >> 2);
++                #pragma unroll
++                for (int t = 0; t < NT; ++t)
++                {
++                    float a = acc[t][2 * r], b = acc[t][2 * r + 1];
++                    a += __uint_as_float(exl3_xor_lane<1>(__float_as_uint(a)));
++                    b += __uint_as_float(exl3_xor_lane<1>(__float_as_uint(b)));
++                    a += __uint_as_float(exl3_xor_lane<2>(__float_as_uint(a)));
++                    b += __uint_as_float(exl3_xor_lane<2>(__float_as_uint(b)));
++                    if ((lane & 3) == 0)
++                    {
++                        dst[t * 16] = a;
++                        dst[t * 16 + 8] = b;
++                    }
++                }
++            }
++    }
++    __syncthreads();
++
++    // Sum the slices' partials, output Hadamard (as had_hf / had_ff_r_128_inner<false, true>), store
++    const half4 sv = ((const half4*) (svh + seg * 128))[lane];
++    for (int r = warp_id; r < cnt; r += W)
++    {
++        const float4* r4 = (const float4*) red + (size_t) r * 32 + lane;
++        float4 s = r4[0];
++        #pragma unroll
++        for (int k = 1; k < KS; ++k)
++        {
++            const float4 q = r4[(size_t) k * p.T * 32];
++            s.x += q.x; s.y += q.y; s.z += q.z; s.w += q.w;
++        }
++        const bool f32_out = ACT && !is_shared;
++        float v0, v1, v2, v3;
++        if (f32_out)
++        {
++            v0 = s.x; v1 = s.y; v2 = s.z; v3 = s.w;
++        }
++        else
++        {
++            const half2 lo = __floats2half2_rn(s.x, s.y);
++            const half2 hi = __floats2half2_rn(s.z, s.w);
++            v0 = __low2float(lo); v1 = __high2float(lo); v2 = __low2float(hi); v3 = __high2float(hi);
++        }
++        const float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
++        float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
++        shuffle_had_f4x32(h0, h1, h2, h3, lane);
++        int64_t row;
++        if (is_shared) row = ACT ? r : (y * p.T + r);
++        else
++        {
++            const int raw = __builtin_amdgcn_readfirstlane(p.u_slot[u * p.T + r]);
++            row = raw + (is_up ? p.S : 0);
++        }
++        const int64_t off = row * p.size_n + seg * 128;
++        if (f32_out)
++        {
++            float4 o;
++            o.x = h0 * rs * __low2float(sv.x);
++            o.y = h1 * rs * __high2float(sv.x);
++            o.z = h2 * rs * __low2float(sv.y);
++            o.w = h3 * rs * __high2float(sv.y);
++            ((float4*) ((float*) p.C_r + off))[lane] = o;
++        }
++        else
++        {
++            half4 o;
++            o.x = __hmul2(__floats2half2_rn(h0 * rs, h1 * rs), sv.x);
++            o.y = __hmul2(__floats2half2_rn(h2 * rs, h3 * rs), sv.y);
++            half* C = is_shared ? p.C_s : (half*) p.C_r;
++            ((half4*) (C + off))[lane] = o;
++        }
++    }
++#endif
++}
++
++// LDS of exl3_moe_seg_kernel<.., W, NT>: the warps' rotated chunks, then the K slices' partial sums
++static size_t exl3_moe_seg_smem(int W, int NT, int T)
++{
++    const size_t a = (size_t) W * T * EXL3_SEG_APAD * sizeof(half);
++    const size_t r = (size_t) (W * NT / 8) * T * 128 * sizeof(float);
++    return a > r ? a : r;
++}
++
++// EXL3_MOE_SEG=0: the dedup kernel above for T <= 8 (and no T > 8), as before patch 0013
++static bool exl3_moe_seg_on()
++{
++    static const bool on = []() {
++        const char* env = std::getenv("EXL3_MOE_SEG");
++        return !(env && env[0] == '0');
++    }();
++    return on;
++}
++
++// Largest T exl3_mgemv_dedup_shared takes for an MoE with gate/up k = hidden and down k = intermediate: 16 when the
++// segment kernel serves both above 8 tokens (gate+up 8 x 4: k % 512, down 4 x 8: k % 512), else 8
++int exl3_mgemv_dedup_shared_max_t(int hidden, int intermediate)
++{
++    return (exl3_moe_seg_on() && hidden % 512 == 0 && intermediate % 512 == 0) ? 16 : 8;
++}
++
+ #define EXL3_DEDUP_SH_PAIRS(X) \
+     X(2, 6) X(2, 7) \
+     X(3, 6) X(3, 7) \
+@@ -2120,21 +2555,27 @@ bool exl3_mgemv_dedup_shared
+     const int size_k = (int) A.size(-1);
+     const int size_n = (int) C_r.size(-1);
+     if (!exl3_mgemv_dedup_shared_supported(size_k, size_n, K_r, K_s, mcg, mul1)) return false;
+-    if (!(T >= 2 && T <= 8 && top_k >= 1)) return false;
++    // exl3_moe_seg_kernel layouts (warps, column tiles per warp; K slices = warps * tiles / 8): gate+up 8 x 8 up to
++    // T = 8 and 8 x 4 above (LDS 8 x T x 512 B would pass 60 KiB), down 4 x 8. All layouts were within ~10% at T = 6, 8.
++    const int seg_w = act ? 4 : 8;
++    const int seg_nt = (act || T <= 8) ? 8 : 4;
++    const bool seg = exl3_moe_seg_on() && size_k % (128 * (seg_w * seg_nt / 8)) == 0;
++    if (!(T >= 2 && T <= (seg ? 16 : 8) && top_k >= 1)) return false;
+     const int S = (int) u_exp.size(0);
+     const int n_s = (int) B_s.numel();
+     const int S_r_y = act ? S : (2 * S);
+-    if (!(S >= 1 && S_r_y <= 128 && n_s == (act ? 1 : 2))) return false;
++    if (!(S >= 1 && (seg || S_r_y <= 128) && n_s == (act ? 1 : 2))) return false;
+     if ((int) u_slot.size(0) != S || (int) u_slot.size(1) != T) return false;
+ 
+     const int mr = T <= 4 ? 4 : T <= 6 ? 6 : 8;
++    const size_t smem_seg = exl3_moe_seg_smem(seg_w, seg_nt, T);
+     const size_t sa_stream = (size_t) EXL3_DEDUP_SH_WARPS * T * 128 * sizeof(half);
+     const size_t sa_one = (size_t) size_k * sizeof(half);
+     const size_t sa = (!act && mr >= 6)
+         ? (sa_stream > sa_one ? sa_stream : sa_one)
+         : (size_t) T * size_k * sizeof(half);
+     const size_t red = (size_t) EXL3_DEDUP_SH_WARPS * 16 * mr * sizeof(float);
+-    const size_t smem = sa > red ? sa : red;
++    const size_t smem = seg ? smem_seg : (sa > red ? sa : red);
+     if (smem > 60 * 1024) return false;
+ 
+     TORCH_CHECK(A.dtype() == at::kHalf && A.is_contiguous(), "exl3_mgemv_dedup_shared: A fp16 contiguous");
+@@ -2181,6 +2622,22 @@ bool exl3_mgemv_dedup_shared
+     p.n_s = n_s;
+     p.act_limit = (float) act_limit;
+ 
++    if (seg)
++    {
++        const dim3 grid_s(size_n / 128, n_s + S_r_y);
++        const dim3 block_s(seg_w * 32);
++        #define EXL3_SEG_LAUNCH(a, b) \
++            if (K_r == a && K_s == b) { \
++                if (act)              hipLaunchKernelGGL((exl3_moe_seg_kernel<a, b, true,  4, 8>), grid_s, block_s, smem, stream, p); \
++                else if (seg_nt == 8) hipLaunchKernelGGL((exl3_moe_seg_kernel<a, b, false, 8, 8>), grid_s, block_s, smem, stream, p); \
++                else                  hipLaunchKernelGGL((exl3_moe_seg_kernel<a, b, false, 8, 4>), grid_s, block_s, smem, stream, p); \
++                return true; \
++            }
++        EXL3_DEDUP_SH_PAIRS(EXL3_SEG_LAUNCH)
++        #undef EXL3_SEG_LAUNCH
++        return false;
++    }
++
+     const dim3 grid(size_n / 16, n_s + S_r_y);
+     const dim3 block(EXL3_DEDUP_SH_WARPS * 32);
+ 

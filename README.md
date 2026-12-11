@@ -7,7 +7,7 @@ tool calls, vision, **256k-token context**, and **~209 tok/s speculative decodin
 
 ## Highlights
 
-- **Near-roofline RDNA4 decode (`0001`–`0012` kernel patches + Triton fusions):**
+- **Near-roofline RDNA4 decode (`0001`–`0013` kernel patches + Triton fusions):**
   - **Plain single-stream decode:** **137.6 tok/s** offline (with `gdn_decode_fused` + `in_proj_ba` fold, deferred MoE combine, `w8a16_rows`, and patch `0011` rotation overlap; up from 129.3 tok/s with `0001`–`0010`).
   - **MTP-2 / MTP-3 speculative decoding:** **208.1–208.7 tok/s** overall (**255 tok/s code, 269 tok/s math**, `11.2–12.9 ms/step`, `12.46 GiB` weights) on GPU-only KV; at full **256k host KV + vision**, `vision-mtp2-256k-host` reaches **180.6 tok/s** median (**212.2 tok/s code**) and `vision-mtp3-256k-host` reaches **229.5 tok/s code / 211.1 tok/s at 137k** (`14,367 MiB` KFD) — powered by streaming-LDS heterogeneous multi-row GEMV (`MR=2/4/6/8/16`, `lm_head` at up to **610 GB/s**), fused shared+deduplicated-routed multi-token MoE (`0008`), fused single-launch GDN decode (`gdn_decode_fused.py`), and our L2-scratch HiSparse residency resolver (`hisparse_resolver.py`).
   - **DFlash2 speculative decoding (`N=5`):** **198.7 tok/s** overall (**275.9 tok/s code, 298.2 tok/s math**, `14.74 ms/step`, `12.37 GiB` weights, `14,645 MiB` server peak) on GPU KV, and now **full 256k / 128k host KV + vision** (`vision-dflash2-256k-host`: **221.5 tok/s code**, `14,506 MiB` KFD; `vision-dflash2-128k-host` on Unbound `2.92 bpw`: **277.0 tok/s code**, `14,820 MiB` KFD, 102k needle PASS) — quantizing all 33 dense drafter linears to single-kernel W8A16 G128 INT8 (-256 MiB VRAM, 3.8× faster drafter GEMMs), pruning `compute_candidates` to the target's draft vocabulary (`-0.74 ms/step`), and eliminating tap clones.
@@ -153,12 +153,13 @@ All profiles default to `EXL3_HC_EXL3=0`: quantizing hyper-connection `hc_up` (p
 
 ## Architecture & Key Optimizations
 
-- **EXL3 RDNA4 Kernel Patch Series (`vllm_plugin/patches/exl3-fork/0001`–`0012`):**
+- **EXL3 RDNA4 Kernel Patch Series (`vllm_plugin/patches/exl3-fork/0001`–`0013`):**
   - `0001`–`0006`: Barrier-free `fdot2` GEMV core, multi-row verify GEMV, graph-safe fused Hadamards, AMD lane-0 block-reduction fix, and fused multi-row GEMV (`exl3_gemv_mr_fused`).
   - `0007`: RDNA4 issue-rate trellis decode (inline asm 16-bit codebook hash, `v_bfe_u32` bitfields, ping-pong software-pipelined trellis loads, VALU-only DPP Hadamard butterflies).
   - `0008`: Streaming-LDS heterogeneous flat-block `exl3_gemv_mr_fused` (`MR=2/4/6/8/16`, grid-aware streaming threshold, `0007` pipelining, up to **610 GB/s** on `lm_head`), plus graph-safe multi-token MoE expert deduplication (`exl3_mgemv_dedup`) and **fused shared+deduplicated-routed multi-token MoE** (`exl3_mgemv_dedup_shared`, 2 HIP launches for `T=2..8` with LDS `had_in`, on-the-fly SiLU-mul, completion-counter `had_out`, and streaming `5–8 KiB` LDS on `T >= 5`).
   - `0009` & `0010`: 1-token fused shared+routed MoE (`exl3_moe_shared_mgemv`) and 1-token mixed-width grouped GEMV (`exl3_gemv_groups`).
   - `0011` & `0012`: Rotation-overlap prefetch + 8-tile 2–3-bit grouping (`0011`), and slim serving extension (`0012`, `EXL3_SLIM_SERVING=1`, dropping 52 unused cooperative GEMM/quantizer TUs and shrinking lock/workspace pools for **`-24 MiB`** permanent non-torch VRAM and 2× faster builds).
+  - `0013`: Segment multi-token MoE kernel (`exl3_moe_seg_kernel` behind `exl3_mgemv_dedup_shared`): one block per 128-column segment rotates each input chunk once for all its tiles, register-ring trellis loads, in-block output Hadamard, `fdot2` up to 4 rows and gfx12 WMMA from 5, verify windows up to `T=16`; MoE 30–50% faster per layer, DFlash2 `N=7` **+7.7%**, MTP-3 **+4.4%**, two concurrent spec requests **+18.6%** (`EXL3_MOE_SEG=0` to disable).
 - **Triton, Decode & VRAM Optimizations (`vllm_plugin/exl3rocm/`):**
   - Single-launch fused GDN decode (`gdn_decode_fused.py`, conv1d + delta-rule + gated RMSNorm + `in_proj_ba` with zero-spill HMA stride alignment), deferred MoE combine fused into `hc_combine_norm`, single-kernel W8A16 G128 INT8 Triton WMMA + rows kernel (`w8a16_linear.py`) backing DFlash2's 33 dense linears and Qwen4's 81 `hc_down` layers, single-block `moe_route_dedup`, fused QSA indexer prepare + `mul_sigmoid` gate, and draft-vocab pruned DFlash2 `compute_candidates`.
   - VRAM reclamation & HiSparse (`vram_opt.py`, `topk_topp_rdna4.py`, `hisparse_qsa.py`, `hisparse_resolver.py` / `csrc/hisparse_resolver/resolver.hip`, `octave.py`, `phase_temperature.py`, `ops.py`, `moe_ops.py`, `vision_stream.py`): L2-scratch HiSparse residency resolver lifting RDNA4's 64 KiB LDS cap (unlocking 256k MTP-3 and DFlash2 `N=5`), 64-split RDNA4 Triton top-k/top-p sampler & HiSparse int32 sort (`112.8 µs`, avoids `torch.sort` code objects), packed FP8 QSA indexer (`indexer_kv_dtype="fp8"`), elided HiSparse Octave shadow tables, slim shared-prefill exact ring (`44.2 → 6.84 MiB`), PyTorch `hipBLASLt` prefill GEMMs (`torch.mm`/`torch.bmm`, eliminating rocBLAS + `DevCtx::get_ws`), shared MoE prefill buffer, `RECON_SLICE_N=8192`, shared graph-capture stream, zero-sync phase-aware `<think>` temperature scaling, and host-constructed streamed vision weights.
@@ -178,7 +179,7 @@ All profiles default to `EXL3_HC_EXL3=0`: quantizing hyper-connection `hc_up` (p
 ## Documentation
 
 - [Bandwidth optimization plan & benchmark log](docs/BANDWIDTH_OPTIMIZATION_PLAN.md): full Phase 1–4 roofline analysis, kernel microbenchmarks, perplexity checks, and end-to-end progression from 92 → 209 tok/s (298 tok/s math).
-- [Plugin reference & environment switches](vllm_plugin/README.md): every module, fork patch `0001`–`0012`, Qwen3.8-27B profiles, and kill switches.
+- [Plugin reference & environment switches](vllm_plugin/README.md): every module, fork patch `0001`–`0013`, Qwen3.8-27B profiles, and kill switches.
 - [Qwen4 technical notes](docs/QWEN4.md): architecture mapping, HiSparse on AMD, Octave KV, checkpoint upgrade, and bugs fixed.
 - [Standalone server](docs/STANDALONE.md), [kernel status](docs/STATUS.md), [optimisation notes](docs/OPTIMIZATION.md), [decode trace](docs/DECODE_TRACE.md).
 

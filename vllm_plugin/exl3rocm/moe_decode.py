@@ -217,8 +217,8 @@ class _SharedFused:
             _sf_buffers[key] = (torch.empty((2, ex.I), dtype=torch.float16, device=dev),
                                 torch.empty((1, ex.H), dtype=torch.float16, device=dev),
                                 torch.zeros(4096, dtype=torch.int32, device=dev),
-                                torch.empty((16, ex.I), dtype=torch.float16, device=dev),
-                                torch.empty((8, ex.H), dtype=torch.float16, device=dev))
+                                torch.empty((32, ex.I), dtype=torch.float16, device=dev),
+                                torch.empty((16, ex.H), dtype=torch.float16, device=dev))
         self.sh_gu, self.sh_out, self.counters, self.sh_gu_mr, self.sh_out_mr = _sf_buffers[key]
         assert (2 + 2 * ex.top_k) * (ex.I // 128) <= 4096 and (1 + ex.top_k) * (ex.H // 128) <= 4096
         self.has_dedup_shared = (
@@ -228,13 +228,16 @@ class _SharedFused:
             and E.exl3_mgemv_dedup_shared_supported(ex.H, ex.I, ex.K_gate, self.K_gu, True, False)
             and E.exl3_mgemv_dedup_shared_supported(ex.I, ex.H, ex.K_down, self.K_d, True, False)
         )
+        # 16 with the segment kernel (fork patch 0013), else 8
+        self.max_t = (int(E.exl3_mgemv_dedup_shared_max_t(ex.H, ex.I))
+                      if hasattr(E, "exl3_mgemv_dedup_shared_max_t") else 8)
         if self.has_dedup_shared:
-            logger.info_once("exl3rocm: %s=1: multi-token MoE (T=2..8) fuses shared+routed dedup + Hadamards + SiLU",
-                             DEDUP_SHARED_ENV)
+            logger.info_once("exl3rocm: %s=1: multi-token MoE (T=2..%d) fuses shared+routed dedup + Hadamards + SiLU",
+                             DEDUP_SHARED_ENV, self.max_t)
 
     def can_mr(self, ex, T: int) -> bool:
         S = T * ex.top_k
-        return (self.has_dedup_shared and 2 <= T <= 8 and ex._can_dedup(T)
+        return (self.has_dedup_shared and 2 <= T <= self.max_t and ex._can_dedup(T, self.max_t)
                 and (2 + 2 * S) * (ex.I // 128) <= self.counters.numel()
                 and (1 + S) * (ex.H // 128) <= self.counters.numel())
 
@@ -369,7 +372,10 @@ def install():
             st = self.__dict__["_exl3_md"] = (ex, _SharedFused.make(self, ex) if ex is not None else None)
         ex, sf = st
         T = hidden_states.shape[0] if hidden_states.dim() == 2 else -1
-        if ex is None or already_sequence_parallel or T < 1 or not ex.decode_ready(T):
+        if ex is None or already_sequence_parallel or T < 1:
+            return orig(self, hidden_states, already_sequence_parallel)
+        wide = sf is not None and T > 1 and not ex.decode_ready(T) and sf.can_mr(ex, T)   # 9..16 tokens: forward_mr only
+        if not (ex.decode_ready(T) or wide):
             return orig(self, hidden_states, already_sequence_parallel)
         x = hidden_states
         runner = self.experts

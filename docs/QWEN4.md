@@ -1018,6 +1018,62 @@ Because `vision-mtp2-256k-host` now peaks `253 MiB` lower in `fdinfo` (`154 MiB`
 previous 128k default while serving the full 262,144-token context with `1,450 MiB` of desktop headroom (`1,610 MiB`
 against `fdinfo`), `serve-qwen4.sh` now defaults to `vision-mtp2-256k-host`.
 
+## Segment MoE kernel for verify windows (2026-12-11: patch 0013)
+
+The multi-token MoE kernel of patch 0008 (`exl3_mgemv_dedup_shared`) gave every 16-column tile its own block. Each
+block re-read and re-rotated all of its rows' inputs (32 times per gate/up matrix), and the output Hadamard needed
+completion counters. At `T=8` that overhead alone (~19 µs of a 49 µs gate+up) was more than the weights' DRAM time.
+TensorFold (same chip) verifies 16 rows in one WMMA pass, which pointed at this kernel.
+
+Patch 0013 adds `exl3_moe_seg_kernel` behind the same entry point:
+- one block per (matrix, 128-column segment), its warps split into column groups x K slices;
+- a warp rotates each 128-element input chunk once for all of its column tiles and streams the trellis words
+  through a register ring;
+- the block sums the K slices and rotates the outputs in LDS, with no counters;
+- products use `fdot2` for 1-4 rows and gfx12 WMMA for 5-16;
+- layouts are gate+up 8 warps x 8 tiles (`T <= 8`) or 8 x 4 (`T > 8`, LDS), and down 4 x 8.
+
+`exl3_mgemv_dedup_shared_max_t` reports 16, and the plugin then sends verify windows of 9-16 tokens (concurrent
+requests) to it too; the routing kernel packs 16 tokens into its 64-bit slot mask.
+
+Per layer (graph-timed, `U` distinct experts, layer 20: routed K 2/2/3, shared K 6):
+
+| T | U | gate+up, 0008 -> 0013 | down, 0008 -> 0013 |
+|---|---:|---:|---:|
+| 4 | 16 | 39.2 -> 31.7 µs | 27.9 -> 20.0 µs |
+| 6 | 25 | 48.7 -> 41.2 µs | 39.7 -> 27.0 µs |
+| 8 | 30 | 62.9 -> 48.2 µs | 58.1 -> 31.3 µs |
+| 16 | 50 | 148.6 -> 87.4 µs (two `T=8` calls) | 128.7 -> 56.7 µs |
+
+Layer 21 (routed K 3/3/3) gives the same picture, and `T=2..3` gains 5-25%. End to end, offline 6-prompt bench
+(512 tokens, greedy). Step time = decode time / drafts, mean of 2 runs:
+
+| config | patch 0008 kernel | patch 0013 kernel |
+|---|---:|---:|
+| MTP-3 | 207.1 tok/s, 12.95 ms/step | **216.3 tok/s**, 12.50 ms/step |
+| DFlash2 `N=5` | 197.2 tok/s, 14.48 ms/step | **202.7 tok/s**, 13.80 ms/step |
+| DFlash2 `N=7` | 169.7 tok/s, 17.53 ms/step | **182.8 tok/s**, 16.16 ms/step |
+| 2 concurrent DFlash2 `N=4` (10-row windows), aggregate | 220.8 tok/s | **261.9 tok/s** |
+
+Accuracy:
+- Kernel outputs agree with patch 0008 to fp16 rounding: gate/up rms ~3-5e-5 relative, because the summation order
+  differs. Down from the same input is within 1e-7, and bit-equal when every row takes the `fdot2` path.
+- Acceptance stays within 1.2%.
+- Greedy outputs diverge only at near ties ("stormy" vs "tempestuous") and stay coherent.
+
+`EXL3_MOE_SEG=0` restores the patch 0008 kernel and the `T <= 8` limit.
+
+Findings:
+- gfx1201's `v_wmma_f32_16x16x16_f16` costs ~16 VALU cycles and does not overlap other VALU work (8 WMMA + 320 FMA
+  take the sum of both). Regrouping the decoded tile into the B operand adds 8 selects and 4 `ds_bpermute`, so
+  `fdot2` (4 VALU per row per tile) is cheaper below ~5 rows.
+- The kernel is now bound by the trellis decode, not memory. Without weight loads, gate+up at `T=8` goes from 48.4 to
+  46.8 µs; without the mcg decode (~41 VALU per 16x16 tile) it goes to 28.1 µs. Layouts from 4 to 8 warps and
+  180-230 VGPRs were all within 10%.
+- Our DFlash2 drafter has block size 8, so one request verifies at most 8 rows. A 16-row flat verify like
+  TensorFold's needs a 16-block drafter. At 16 GB the per-request speculative state (~0.7 GiB at `N=7`) limits
+  concurrent speculative requests to small `N`.
+
 ## Open issues
 
 - **Octave quality.** Measured as KL against fp16 KV ([Octave KV cache](#octave-kv-cache)): about 1.6x fp8's, 97.0%

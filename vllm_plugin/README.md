@@ -26,7 +26,7 @@ Status: experimental. Tested with two checkpoints on one GPU: Mia-AiLab's Qwen4-
 | `exl3rocm/plugin.py` | `exl3` quantization config, per-checkpoint-tensor ("group") linear method, fp8 / host embedding methods, EXL3 FusedMoE method, vLLM patches |
 | `exl3rocm/ops.py` | opaque torch custom ops over the compiled kernel extension (incl. `EXL3_MRF_MAX=16`, `EXL3_MRF_HETERO=1`, `EXL3_GEMV_GROUPS=1`, `EXL3_RECON_SLICE_N=8192`, `EXL3_TORCH_HGEMM=1`) |
 | `exl3rocm/moe_ops.py` | routed-expert compute for EXL3 MoE layers (graph-safe GEMV + deduplicated multi-token `exl3_mgemv_dedup` + single-block `moe_route_dedup`, batched reconstruct for prefill with `EXL3_TORCH_HGEMM=1` + `EXL3_MOE_SHARE_WBUF=1`) |
-| `exl3rocm/moe_decode.py` | whole-block Qwen4 MoE fast path (`EXL3_MOE_DECODE=1`, `EXL3_MOE_DEFER_COMBINE=1`): `0009` 1-token shared+routed fusion (`EXL3_MOE_SHARED_FUSED=1`) and `0008` `T=2..8` fused shared+dedup-routed MoE (`EXL3_MOE_DEDUP_SHARED=1`) |
+| `exl3rocm/moe_decode.py` | whole-block Qwen4 MoE fast path (`EXL3_MOE_DECODE=1`, `EXL3_MOE_DEFER_COMBINE=1`): `0009` 1-token shared+routed fusion (`EXL3_MOE_SHARED_FUSED=1`) and `0008` `T=2..8` fused shared+dedup-routed MoE (`EXL3_MOE_DEDUP_SHARED=1`; `T=2..16` with `0013`) |
 | `exl3rocm/w8a16_linear.py` | single-kernel Triton WMMA + completion-counter Split-K W8A16 group-128 INT8 linear and `M=1..3` `w8a16_rows_kernel` (`EXL3_W8A16_ROWS=1`) |
 | `exl3rocm/hc_decode.py` | fused hyper-connection `hc_up_mix` (per-row INT8 `EXL3_HC_UP_INT8=1`), deferred MoE combine + `hc_combine_norm`, and W8A16 G128 `hc_down` (`EXL3_HC_DOWN_INT8=1`) |
 | `exl3rocm/gdn_decode_fused.py` | single-launch Triton GDN decode (`EXL3_GDN_DECODE_FUSE=1`, `EXL3_GDN_DECODE_BA=1`): `in_proj_ba` + conv1d + delta-rule + gated RMSNorm with alignment-preserved HMA strides (0-byte spill) |
@@ -61,7 +61,7 @@ Status: experimental. Tested with two checkpoints on one GPU: Mia-AiLab's Qwen4-
 | `tools/longctx_bench.py`, `tools/concurrency_bench.py` | long-prompt prefill/decode, concurrent streams |
 | `tools/mem_probe.sh` | start a profile, report KV capacity and peak VRAM under stress |
 | `tools/calib_kv_means.py` | recompute `kv_means.pt` (run inside the image) |
-| `patches/exl3-fork/` | kernel patches `0001`–`0012` on the pinned fork (decode GEMV, multi-row verify GEMV, graph-safe fused Hadamards, lane-0 reduction fix, RDNA4 issue-rate pipelining, streaming hetero MRF + fused shared/dedup multi-token MoE, 1-token shared MoE, mixed-width grouped GEMV, rotation-overlap prefetch, slim serving VRAM build) |
+| `patches/exl3-fork/` | kernel patches `0001`–`0013` on the pinned fork (decode GEMV, multi-row verify GEMV, graph-safe fused Hadamards, lane-0 reduction fix, RDNA4 issue-rate pipelining, streaming hetero MRF + fused shared/dedup multi-token MoE, 1-token shared MoE, mixed-width grouped GEMV, rotation-overlap prefetch, slim serving VRAM build, segment multi-token MoE) |
 | `patches/vllm-0.28.0-rdna4/` | legacy: vLLM 0.28 GDN metadata patch, mounted over the image by `run_exl3_server.sh` (main has the fix) |
 | `tests/xcheck_ext.py` | bitwise cross-check of two extension builds |
 | `tests/sweep_op.py` | fault-isolation sweep of the op over every checkpoint shape |
@@ -141,7 +141,8 @@ Qwen4 switches (defaults in parentheses):
 - `EXL3_DFLASH_INT8` (1), `EXL3_DFLASH_DRAFT_VOCAB` (1), `EXL3_DFLASH_ZERO_CLONE` (1): W8A16 G128 INT8 quantization of all 33 dense DFlash2 linears (-256 MiB VRAM, 3.8× faster drafter GEMMs), draft-vocab pruned `compute_candidates` (-0.74 ms/step), and zero-clone tap capture;
 - `EXL3_GDN_SPEC_FUSE` (1): enables ROCm Triton `fused_gdn_decode_post_conv_mtp_triton` for FP16 speculative decode (3.1× faster GDN verify);
 - `EXL3_QSA_INDEXER_FUSE` (1), `EXL3_QSA_GATE_FUSE` (1): fuses QSA indexer Q/K RMSNorm + MRoPE + compression + ring update and `mul_sigmoid` output gate;
-- `EXL3_MOE_DEDUP` (1), `EXL3_MOE_DEDUP_SHARED` (1): cross-token routed-expert deduplication and fused shared+routed multi-token MoE for `T=2..8` (patch 0008);
+- `EXL3_MOE_DEDUP` (1), `EXL3_MOE_DEDUP_SHARED` (1): cross-token routed-expert deduplication and fused shared+routed multi-token MoE for `T=2..8` (patch 0008), `T=2..16` when the extension has patch 0013;
+- `EXL3_MOE_SEG` (1, read by the extension): patch 0013's segment kernel for the fused multi-token MoE; `0` falls back to the patch 0008 kernel (`T <= 8`);
 - `EXL3_MRF_MAX` (16), `EXL3_MRF_HETERO` (1): extends `exl3_gemv_mr_fused` up to `M=16` and merges unequal-width groups sharing `K` into one flat-block launch;
 - `EXL3_QSA_LOGITS_BUFFER` (1): eager QSA indexer prefill writes its fp32 logits into one persistent buffer
   (`max_num_batched_tokens x max_model_len / 4`, at most 128 MiB) instead of a new allocation per step, which kept
@@ -219,6 +220,15 @@ omits 52 unused cooperative GEMM / quantizer translation units (`comp_units_rdna
 and shrinks `DevCtx` lock/workspace allocations (`MAX_TILES_C` `1M -> 128k`, `WORKSPACE_SIZE` `16 -> 4 MiB`), retaining
 100% generality across all `K=1..8` and codebooks (`base`/`mcg`/`mul1`) while cutting permanent non-torch VRAM by
 **24 MiB** (`67 -> 43 MiB`, `-18 MiB` fatbin + `-6 MiB` locks) and doubling extension build speed (`120 -> 68` TUs).
+
+Patch 0013 (`0013-moe-segment-multirow.patch`) adds `exl3_moe_seg_kernel` behind `exl3_mgemv_dedup_shared`: one
+block per (matrix, 128 columns) instead of per 16-column tile, so each warp rotates its input chunks once for all of
+its column tiles, keeps the trellis words in a register ring, and the block rotates the outputs in LDS (no completion
+counters). Products use `fdot2` up to 4 rows and gfx12 WMMA from 5. Verify windows of `T=2..16` tokens
+(`exl3_mgemv_dedup_shared_max_t`); outputs agree with patch 0008 to fp16 rounding. MoE time per layer drops 30-45% at
+`T=6..8` and ~50% at `T=16`: DFlash2 `N=7` +7.7%, `N=5` +2.8%, MTP-3 +4.4%, two concurrent `N=4` requests +18.6%
+(see `docs/QWEN4.md`, segment MoE kernel). `EXL3_MOE_SEG=0` turns it off. Without it, or with an extension that
+lacks the patch, the plugin keeps the `T <= 8` limit.
 
 The kernel extension must include `patches/exl3-fork/0004-block-reduce-broadcast-lane0.patch`: without it the
 gated shared-expert merge is wrong on AMD and MoE outputs are 20-40% off (see `docs/QWEN4.md`, finding 1).

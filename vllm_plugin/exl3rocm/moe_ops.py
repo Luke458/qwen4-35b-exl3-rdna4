@@ -94,11 +94,11 @@ class _SmallWorkspace:
         self.o = torch.empty((chunk_tokens, 1, H), dtype=f32, device=device)
         self.idx = torch.empty((1, max(S, S2)), dtype=torch.int64, device=device)
         self.w = torch.empty((chunk_tokens, 1, top_k), dtype=f32, device=device)
-        # Deduplication tables for exl3_mgemv_dedup (sized for up to 8 tokens, <4 KiB total)
+        # Deduplication tables for exl3_mgemv_dedup / _dedup_shared (up to chunk_tokens <= 16 tokens, <17 KiB)
         self.u_exp = torch.empty((S,), dtype=torch.int64, device=device)
         self.u_cnt = torch.empty((S,), dtype=torch.int32, device=device)
-        self.u_tok = torch.empty((S * min(chunk_tokens, 8),), dtype=torch.int32, device=device)
-        self.u_slot = torch.empty((S * min(chunk_tokens, 8),), dtype=torch.int32, device=device)
+        self.u_tok = torch.empty((S * chunk_tokens,), dtype=torch.int32, device=device)
+        self.u_slot = torch.empty((S * chunk_tokens,), dtype=torch.int32, device=device)
         # slot -> token (within chunk), and the doubled table for the combined launch
         tok = torch.arange(chunk_tokens, device=device).repeat_interleave(top_k)
         self.tok = tok
@@ -195,7 +195,7 @@ def _triton_kernels():
             for t in tl.static_range(T_CONST):
                 for j in tl.static_range(TOPK):
                     eid = tl.load(ids_ptr + t * TOPK + j).to(tl.int32)
-                    nib = tl.full([E], (8 + j) << (4 * t), dtype=tl.int64)
+                    nib = tl.full([E], 8 + j, dtype=tl.int64) << (4 * t)   # token 15 sets the sign bit
                     slot_packed = tl.where(ar == eid, slot_packed | nib, slot_packed)
 
             active = (slot_packed != 0).to(tl.int32)
@@ -225,7 +225,7 @@ def _triton_kernels():
             T_CONST: tl.constexpr, E: tl.constexpr, TOPK: tl.constexpr, S_PAD: tl.constexpr,
             WRITE_IDX: tl.constexpr,
         ):
-            # Single-block fused routing + deduplication for 2 <= T <= 8 tokens.
+            # Single-block fused routing + deduplication for 2 <= T <= 16 tokens (4 bits per token in slot_packed).
             # Bitwise identical to moe_route + moe_dedup_ids (same fp32 softmax, NaN guard, lower-index tie break).
             ar = tl.arange(0, E)
             kar = tl.arange(0, TOPK)
@@ -245,7 +245,7 @@ def _triton_kernels():
                     sel = tl.where(kar == j, v, sel)
                     if WRITE_IDX:
                         ids = tl.where(kar == j, i.to(tl.int64), ids)
-                    nib = tl.full([E], (8 + j) << (4 * t), dtype=tl.int64)
+                    nib = tl.full([E], 8 + j, dtype=tl.int64) << (4 * t)   # token 15 sets the sign bit
                     slot_packed = tl.where(ar == i, slot_packed | nib, slot_packed)
                     p = tl.where(ar == i, -1.0, p)
                 sel = sel / tl.sum(sel, 0)
@@ -435,10 +435,12 @@ class Exl3Experts:
         return 1 <= T <= self.chunk_tokens and self.gu_fusable and 2 * T * self.top_k <= MGEMV_MAX_SLOTS \
             and (self.E & (self.E - 1)) == 0 and (self.top_k & (self.top_k - 1)) == 0
 
-    def _can_dedup(self, T: int) -> bool:
+    def _can_dedup(self, T: int, max_t: int = 8) -> bool:
+        """Deduplicated routing tables for T tokens. max_t > 8: only for exl3_mgemv_dedup_shared, which takes up to
+        16 tokens (exl3_mgemv_dedup_shared_max_t) and has no multi-matrix slot limit."""
         S = T * self.top_k
-        return (_has_mgemv_dedup() and _MOE_DEDUP_MIN_T <= T <= 8 and self.top_k <= 8
-                and self.gu_fusable and 2 * S <= MGEMV_MAX_SLOTS
+        return (_has_mgemv_dedup() and _MOE_DEDUP_MIN_T <= T <= min(max_t, self.chunk_tokens) and self.top_k <= 8
+                and self.gu_fusable and (max_t > 8 or 2 * S <= MGEMV_MAX_SLOTS)
                 and (self.E & (self.E - 1)) == 0
                 and (self.cb_gate[0] != self.cb_gate[1]) and (self.cb_down[0] != self.cb_down[1]))
 
