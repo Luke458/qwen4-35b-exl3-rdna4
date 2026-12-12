@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B EXL3 on vLLM main (gfx1201): technical notes
 
 How [Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB) (revision
-`550992c508ef102309bb4e80b0c2bc3053c1a780`, with Qwen's updated MTP head spliced in: see
+`550992c508ec102309bb4e80b0c2bc3053c1a780`, with Qwen's updated MTP head spliced in: see
 [Checkpoint upgrade](#checkpoint-upgrade-2026-12-08); measurements before 2026-12-08 used revision
 `7bcdef51fda6862f8fbf13c7f3f2928d0b5c5ad5`), an EXL3 quant of [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B),
 runs in vLLM main (commit `7f302bd2a97bb2d2ad904207a5729c855963070f`) on an RX 9070 XT (gfx1201, 16 GB) through the
@@ -925,6 +925,7 @@ ones left:
 | the same kernel | `EXL3_GDN_DECODE_BA` | also computes `in_proj_ba` (a plain fp16 [64, 2048] GEMV): each program dots its head's b and a rows with the layer input | T=1 12.2 -> 9.4 µs, T=3 19.7 -> 17.0 |
 | `moe_decode.py` + `hc_decode.py` | `EXL3_MOE_DEFER_COMBINE` | the MoE block returns before its combine kernel; the next hyper-connection `combine_and_mix` runs the combine and `hc_combine_norm` as one kernel (any other consumer runs the combine first) | 5.9 -> 4.1 µs, bitwise |
 | `w8a16_linear.w8a16_rows_kernel` | `EXL3_W8A16_ROWS` | the hyper-connection down projection [272, 8192] int8 at 1-3 rows: one weight row per program over the whole K, no Split-K workspace or completion counters | M=1 8.0 -> 6.4 µs, M=3 8.2 -> 7.6 (80 calls per step) |
+| `gdn_spec_replay.py` (2026-12-12) | `EXL3_GDN_SPEC_REPLAY` | in verify steps the same kernel keeps one recurrent state per layer and replays accepted drafts from a 1 KiB-per-head ring instead of storing a state per draft ([GDN spec replay](#gdn-spec-replay-2026-12-12)) | MTP-3 +10%, DFlash2 +8% end to end; 93 / 155 fewer KV blocks |
 | fork patch 0011 | | the EXL3 GEMVs that rotate their input into LDS start the first trellis group's loads before the rotation; a scheduling barrier keeps each prefetch group's loads where they are written; 2-3-bit tiles prefetch in groups of 8 | bitwise; plain +1.2% end to end |
 
 All are on by default; each `=0` restores the old path. The GDN kernel's last-arriving program of each key head
@@ -1155,6 +1156,58 @@ Chunk size: with the fused kernels a 2,048-token chunk runs MoE as two 1,024-tok
 activations would not fit the shared buffer), so larger chunks no longer save MoE time. The 2,048 / 4,096 rows
 measured on 2026-12-12 with the gather combine (+28% / +46% prefill, +326 MiB at 137k) predate this; the profiles
 keep 1,024.
+
+## GDN spec replay (2026-12-12)
+
+For speculative decoding vLLM keeps a full fp32 recurrent state per GDN layer (2 MiB) for every draft position, so
+the next step can start from whichever draft the rejection sampler accepted. Each of those slots is a whole KV block
+(2.125 MiB). In `vision-mtp3-256k-host` they were 93 of the 284 device blocks a 256k request needs (indexer 61,
+HiSparse hot 30 + resident 6, GDN 30 x 6, PLE 6, raw keys 1); with DFlash2 `N=5`, 155 blocks. vLLM's own fix
+(ReplaySSM) does not support GDN with speculative decoding and does not work with KV connectors such as HiSparse.
+
+`gdn_spec_replay.py` (`EXL3_GDN_SPEC_REPLAY`, default on for one sequence with drafts) keeps one slot per layer:
+
+- Slot 0 holds the state after the window's first token, as before. For each draft token the fused decode kernel
+  writes what its recurrent step used (normalised k, conv output v, decay, beta: 1 KiB per value head) to a
+  per-layer ring of `drafts x 32 x 260` fp32 (3 MiB in all for MTP-3, 5 MiB for `N=5`) instead of a full state.
+- The state after draft j is slot 0 advanced by ring rows 0..j-1. The next window's kernel replays the accepted
+  drafts (`num_accepted - 1` rows, at most 4 x 2 MiB of state reads) before its own tokens.
+- With prefix caching vLLM copies a draft state twice: the pre-copy into a new block before a step and the boundary
+  snapshot after it. Those run with their recurrent-state copies off (the flags ReplaySSM uses) and a materialize
+  kernel writes slot 0 advanced by the same rows instead. Conv windows are vLLM's, unchanged.
+- `get_mamba_num_speculative_blocks` returns 0, so the KV planner allocates no draft slots.
+
+Exactness: the replay is the kernel's own per-token step on the same fp32 inputs. In the unit tests the window
+outputs, conv windows, slot 0, the materialized columns and the snapshots are bitwise equal to the stored-state path
+for 1-4 accepted tokens (`multiple_of(ptr, 16)` on the int64 table addresses was needed: without it Triton picked
+another layout and reduction order, 1-ulp differences in ~5% of elements). Greedy token ids are identical to the
+stored-state path on the offline 6-prompt bench (400 tokens each) for MTP-3 and DFlash2 `N=5`, and on a 3,000-token
+prefix-cached decode that crossed a block boundary (pre-copy and snapshot with replayed rows), including two
+resumes from the cache. Longer decodes are not reproducible even with replay off (two replay-off runs of 5,000
+tokens part at token 3,153), so they cannot be compared token for token. 137k needle 5/5 with both follow-ups on
+`vision-mtp3-256k-host` and `vision-dflash2-256k-host`.
+
+| | stored states | replay |
+|---|---:|---:|
+| device blocks per 256k request, MTP-3 / DFlash2 `N=5` | 284 / 340 | 191 / 185 |
+| `--kv-cache-memory-bytes`, MTP-3 / DFlash2 (need + 16 spare blocks) | 660,602,880 / 786,432,000 | 463,470,592 / 450,101,248 |
+| offline decode, MTP-3 (6 x 400, stock checkpoint) | 203.9 tok/s | 224.4 tok/s |
+| offline decode, DFlash2 `N=5` (6 x 400) | 183.2 tok/s | 198.2 tok/s |
+| server fdinfo peak, `vision-mtp3-256k-host` (137k needle, stock checkpoint; replay at 195 pages) | 14,219-14,261 MiB | 14,041 MiB |
+
+Decode is faster because a step no longer writes `drafts x 2 MiB` of state per layer.
+
+Spare blocks keep follow-ups cached. A follow-up resumes from the GDN state at the last prompt position aligned to
+the cache-hit granularity (6,528 tokens here: the fp8 indexer's block). Unless that position is also the last
+2,176-token block boundary the request crossed, vLLM stores that state in a detached block that is free (cached,
+refcount 0) while the request is still running, and later allocations in the same request evict it when the pool
+has few free blocks. At 1.02x (3 spare blocks) a 120k prompt on `vision-mtp2-128k-host` lost it, and both
+follow-ups re-read the whole prompt (37-39 s instead of 1.3-1.6 s); 13 spare blocks were enough. A 250k prompt at
+1.02x on the 256k profile kept its cache only because its checkpoint fell on the last boundary. The speculative host
+profiles get 16 spare blocks (34 MiB): `vision-mtp3-256k-host` with a 257,571-token prompt (detached checkpoint)
+answers follow-ups in 0.9-1.0 s. Profiles with more than one
+sequence (`2x64k-host`) and the plain profiles keep vLLM's behaviour. Turn it off with `EXL3_GDN_SPEC_REPLAY=0` (the
+replay profiles' KV budgets are then too small for 256k).
 
 ## Open issues
 

@@ -31,6 +31,26 @@ BA_ENV = "EXL3_GDN_DECODE_BA"
 
 
 @triton.jit
+def _replay_ring(h, row0, n, row_stride, K: tl.constexpr, V: tl.constexpr, RW: tl.constexpr):
+    """Advance one value head's state h [V, K] by the first n draft tokens stored in the ring (n may be 0).
+
+    Each ring row holds what the window's recurrent step used for that token: the normalised k, the conv output
+    v, the decay and beta, so the state equals the per-token state the kernel would otherwise have stored."""
+    o_k = tl.arange(0, K)
+    o_v = tl.arange(0, V)
+    for j in range(n):
+        pr = row0 + j * row_stride
+        k = tl.load(pr + o_k)
+        v = tl.load(pr + K + o_v)
+        decay = tl.load(pr + K + V)
+        beta = tl.load(pr + K + V + 1)
+        h *= decay
+        v = (v - tl.sum(h * k[None, :], 1)) * beta
+        h += v[:, None] * k[None, :]
+    return h
+
+
+@triton.jit
 def _gdn_decode_fused_kernel(
     qkvz,  # [tokens, 2*H*K + 2*HV*V] fp16: q, k, v (pre-conv), z
     stride_qkvz,
@@ -54,6 +74,7 @@ def _gdn_decode_fused_kernel(
     out,  # [tokens, HV*V]
     stride_out,
     ctr,  # [requests * H] int32, zero between launches
+    ring,  # REPLAY: [T_MAX - 1, HV, RW] fp32, this layer's draft-token inputs (see gdn_spec_replay)
     scale,
     eps,
     H: tl.constexpr,
@@ -68,6 +89,8 @@ def _gdn_decode_fused_kernel(
     HID: tl.constexpr,
     TP: tl.constexpr,  # T_MAX rounded up to a power of 2
     BA_X: tl.constexpr,  # compute this head's b and a from xh (in_proj_ba folded in) instead of loading ba
+    REPLAY: tl.constexpr = False,  # spec decode with one state slot: replay accepted drafts from the ring
+    RW: tl.constexpr = 1,  # ring row width (K + V + 4: k, v, decay, beta, padding)
     CS_ALIGN: tl.constexpr = 1,  # guaranteed element alignment of conv_state.stride(0) (e.g. 8 for 16B fp16)
     SSM_ALIGN: tl.constexpr = 1,  # guaranteed element alignment of ssm.stride(0) (e.g. 4 for 16B fp32)
 ):
@@ -96,7 +119,12 @@ def _gdn_decode_fused_kernel(
         accepted = tl.load(num_accepted + i_n).to(tl.int64)
         conv_slot = tl.load(state_idx + i_n * stride_idx).to(tl.int64)
         has_src = (accepted > 0) & (accepted <= T_MAX)
-        src = tl.load(state_idx + i_n * stride_idx + accepted - 1, mask=has_src, other=0).to(tl.int64)
+        if REPLAY:
+            # slot 0 holds the state after the previous window's first token; the accepted drafts after it are
+            # replayed from the ring below
+            src = tl.where(has_src, conv_slot, 0)
+        else:
+            src = tl.load(state_idx + i_n * stride_idx + accepted - 1, mask=has_src, other=0).to(tl.int64)
         off = accepted - 1
     else:
         bos = i_n.to(tl.int64)
@@ -186,6 +214,10 @@ def _gdn_decode_fused_kernel(
         wa = tl.load(w_ba + (HV + i_hv) * HID + o_hid)
         b_all = tl.sum(xt.to(tl.float32) * wb.to(tl.float32)[None, :], 1).to(xh.dtype.element_ty).to(tl.float32)
         a_all = tl.sum(xt.to(tl.float32) * wa.to(tl.float32)[None, :], 1).to(xh.dtype.element_ty).to(tl.float32)
+    if REPLAY:
+        h = _replay_ring(h, ring + i_hv * RW, tl.where(src > 0, tl.minimum(tl.maximum(off, 0), T_MAX - 1), 0),
+                         HV * RW, K, V, RW)
+        tl.debug_barrier()  # every ring row is read before this window's rows overwrite it
 
     for t in range(S):
         row = bos + t
@@ -240,13 +272,23 @@ def _gdn_decode_fused_kernel(
             k = k / tl.sqrt(tl.sum(k * k) + 1e-6)
             q = q * scale
             decay = tl.exp(neg_A * tl.where(xa <= 20.0, tl.log(1.0 + tl.exp(xa)), xa))
+        if REPLAY:
+            if t > 0:
+                pr = ring + (t - 1) * HV * RW + i_hv * RW
+                tl.store(pr + o_k, k)
+                tl.store(pr + K + o_v, v)
+                tl.store(pr + K + V, decay)
+                tl.store(pr + K + V + 1, beta)
         h *= decay
         v = (v - tl.sum(h * k[None, :], 1)) * beta
         h += v[:, None] * k[None, :]
         o = tl.sum(h * q[None, :], 1).to(out.dtype.element_ty)
         if src <= 0:
             o = tl.zeros([V], dtype=out.dtype.element_ty)
-        if SPEC:
+        if REPLAY:
+            if t == 0:
+                tl.store(ssm + conv_slot * stride_ssm + p_h, h.to(ssm.dtype.element_ty), mask=src > 0)
+        elif SPEC:
             dst = tl.load(state_idx + i_n * stride_idx + t).to(tl.int64)
             tl.store(ssm + dst * stride_ssm + p_h, h.to(ssm.dtype.element_ty), mask=(dst > 0) & (src > 0))
 
@@ -279,16 +321,22 @@ def _counters(device, n):
 
 
 def gdn_decode_fused(qkvz, ba, conv_state, conv_w, A_log, dt_bias, ssm, state_idx, norm_w, out, *, H, scale, eps,
-                     sigmoid_gate=False, cu_seqlens=None, num_accepted=None, num_requests=None, x=None, w_ba=None):
+                     sigmoid_gate=False, cu_seqlens=None, num_accepted=None, num_requests=None, x=None, w_ba=None,
+                     ring=None):
     """qkvz [tokens, q k v z], ba [tokens, b a], conv_state [slots, L, DIM] (SD layout), conv_w [DIM, 4],
     ssm [slots, HV, V, K], state_idx [requests] (non-spec) or [requests, T_MAX] with cu_seqlens / num_accepted
     (spec decode); out [tokens, HV*V] receives the norm output (the out_proj input).
-    With ba None, x [tokens, hidden] and w_ba [2*HV, hidden] (fp16, no bias): the kernel computes b and a itself."""
+    With ba None, x [tokens, hidden] and w_ba [2*HV, hidden] (fp16, no bias): the kernel computes b and a itself.
+    ring [T_MAX - 1, HV, K + V + 4] fp32 (spec decode only): one state slot per request; only state_idx[:, 0] is read
+    and the window length comes from the conv state (see gdn_spec_replay)."""
     HV, V, K = ssm.shape[1:]
     spec = cu_seqlens is not None
     n = num_requests if num_requests is not None else state_idx.shape[0]
-    T_MAX = state_idx.shape[1] if spec else 1
     L = conv_state.shape[1]
+    replay = ring is not None
+    T_MAX = (L - 2 if replay else state_idx.shape[1]) if spec else 1
+    if replay:
+        assert spec and n == 1 and ring.shape == (T_MAX - 1, HV, K + V + 4) and ring.dtype == torch.float32
     assert conv_w.shape[-1] == 4 and conv_w.stride(0) == 4 and conv_state.stride(2) == 1
     assert conv_state.stride(1) == qkvz.shape[1] - HV * V
     ba_x = ba is None
@@ -311,9 +359,10 @@ def gdn_decode_fused(qkvz, ba, conv_state, conv_w, A_log, dt_bias, ssm, state_id
         conv_state, cs_s0 // cs_align, conv_w, A_log, dt_bias,
         ssm, ssm_s0 // ssm_align, state_idx, state_idx.stride(0),
         cu_seqlens if spec else state_idx, num_accepted if spec else state_idx,
-        norm_w, out, out.stride(0), ctr, scale, eps,
+        norm_w, out, out.stride(0), ctr, ring if replay else ctr, scale, eps,
         H=H, HV=HV, K=K, V=V, L=L, LP=triton.next_power_of_2(L), T_MAX=T_MAX, SPEC=spec,
         SIGMOID_GATE=sigmoid_gate, HID=hid, TP=triton.next_power_of_2(T_MAX), BA_X=ba_x,
+        REPLAY=replay, RW=K + V + 4 if replay else 1,
         CS_ALIGN=cs_align, SSM_ALIGN=ssm_align, num_warps=NUM_WARPS)
     return out
 
@@ -369,6 +418,14 @@ def _decode_plan(layer, num_tokens):
     return st, md.spec_query_start_loc[:n + 1], md.num_accepted_tokens[:n], n, n_act
 
 
+def _spec_decode_batch(layer) -> bool:
+    from vllm.forward_context import get_forward_context
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+    md = get_forward_context().attn_metadata
+    md = md.get(layer.prefix) if isinstance(md, dict) else None
+    return isinstance(md, GDNAttentionMetadata) and md.num_spec_decodes > 0
+
+
 def _ba_weight(layer):
     """in_proj_ba's weight when the fused kernel can compute it: unquantized fp16 [2*HV, hidden], no bias."""
     w = getattr(layer, "_exl3_gdn_ba_w", False)
@@ -404,16 +461,24 @@ def install():
     if getattr(cls, "_exl3_gdn_decode_fuse", False):
         return
     orig_forward_cuda = cls.forward_cuda
+    from . import gdn_spec_replay
+    gdn_spec_replay.install()
 
     def forward_cuda(self, hidden_states, qkvz_input=None):
         plan = None
         if not torch.cuda.is_current_stream_capturing():
             _counters(hidden_states.device, 4096)  # before any capture
+            if gdn_spec_replay.active():
+                gdn_spec_replay.ring_for(self)
         if hidden_states.dtype == torch.float16 and self._ba_stream is None and _layer_ok(self):
             plan = _decode_plan(self, hidden_states.size(0))
         if plan is None:
+            if gdn_spec_replay.active() and _spec_decode_batch(self):
+                raise RuntimeError(f"{gdn_spec_replay.ENV}=1 needs the fused GDN decode path for verify windows, "
+                                   f"which layer {self.prefix} cannot take; set {gdn_spec_replay.ENV}=0")
             return orig_forward_cuda(self, hidden_states, qkvz_input=qkvz_input)
         st, cu, acc, n_req, n_act = plan
+        ring = gdn_spec_replay.ring_for(self) if cu is not None and gdn_spec_replay.active() else None
         num_tokens = hidden_states.size(0)
         mixed_qkvz, _ = self.in_proj_qkvz(hidden_states if qkvz_input is None else qkvz_input)
         mixed_qkvz = mixed_qkvz.view(num_tokens, -1)
@@ -431,7 +496,7 @@ def install():
         gdn_decode_fused(mixed_qkvz, ba, self.kv_cache[0], conv_w, self.A_log, self.dt_bias, self.kv_cache[1], st,
                          self.norm.weight, core, H=self.num_k_heads, scale=self.head_k_dim ** -0.5,
                          eps=self.norm.eps, sigmoid_gate=self.norm.activation == "sigmoid", cu_seqlens=cu,
-                         num_accepted=acc, num_requests=n_req, x=hidden_states, w_ba=w_ba)
+                         num_accepted=acc, num_requests=n_req, x=hidden_states, w_ba=w_ba, ring=ring)
         if not _logged[0]:
             _logged[0] = True
             logger.info("exl3rocm: %s=1: GDN decode conv + recurrent + gated norm in one launch (%s=0 to disable)%s",

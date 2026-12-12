@@ -61,58 +61,52 @@ HERE=$(dirname "$(realpath "$0")")
 #       visionmtp2hostN / visionmtp3hostN = visionstreamhostN + MTP-2 / MTP-3 (graphs for [1, 3] / [1, 4])
 #       visiondflash5hostN = visionstreamhostN + DFlash2 N=5 INT8 (graphs for [1, 6])
 #
-# "server peak" is the server's own VRAM (card peak minus desktop baseline) under a near-full prompt or
-# --bench-mtp 512 stress run (2026-12-08/10, patches 0001-0012 + INT8 HC + fused multi-token MoE + VRAM pass).
-# Profiles not re-measured after the 2026-12-09 VRAM pass now peak ~200-350 MiB lower than listed (host-init
-# streamed vision, elided HiSparse Octave shadow tables, slim exact ring, RDNA4 Triton top-k/top-p & HiSparse
-# sort, packed FP8 indexer, PyTorch hipBLASLt prefill GEMMs, shared MoE Wbuf, RECON_SLICE_N=8192, patch 0012).
-#   vision-mtp3-256k-host 14,533 MiB  137k needle PASS (85.2 s, 211.1 tok/s decode) + cached follow-up (2.25 s),
-#                         2026-12-10 server (L2 resolver 278 KiB / 4.1 KiB LDS); KFD 14,367; 229.5 code / 174.3 med
-#                         (Unbound 2.92 bpw: KFD 14,841 / 14,786 server peak; 250.6 code / 180.4 explain / 143.8 story)
-#   vision-mtp2-256k-host 14,448 MiB  258k needle 5/5 (181 s prefill) + 2 cached follow-ups (1.8-2.0 s), 640x480
-#                         image (0.8-0.9 s), sampled + greedy, 2026-12-09 server; fdinfo 14,290; 180.6 tok/s served
-#   vision-dflash2-256k-host 14,531 MiB 137k needle PASS (83.0 s, 180.4 tok/s decode) + cached follow-up (0.81 s),
-#                         2026-12-10 server (L2 resolver 410 KiB / 4.9 KiB LDS); KFD 14,506; 221.5 code / 157.1 med
-#   vision-dflash2-128k-host ~14,415 MiB (14,821 MiB / KFD 14,820 on Unbound 2.92 bpw: 277.0 code / 163.1 explain,
-#                         102k needle PASS at 175.8 tok/s, 2026-12-10 server)
-#   vision-mtp2-128k-host 14,410 MiB  128k needle 5/5 (84.5 s) + 2 cached follow-ups (1.6-2.2 s), 640x480 image,
-#                         sampled + greedy, 2026-12-09 server; fdinfo 14,176; 180.2 tok/s median served decode
-#   mtp2-128k-host       ~14,410 MiB  text-only equivalent of vision-mtp2-128k-host
-#   64k             ~14,270 MiB  (129.3 tok/s offline; -160 MiB vs pre-INT8-HC 14,431 MiB)
-#   256k-host       ~14,430 MiB  250k prompt + 2 cached follow-ups, 2 GiB pinned host KV
-#   mtp2-64k         14,860 MiB  208.1 tok/s offline (11.24 ms/step; 239 code / 245 math)
-#   mtp3-64k         14,861 MiB  208.7 tok/s offline (12.92 ms/step; 255 code / 269 math)
-#   mtp4-32k         14,948 MiB  199.8 tok/s offline (14.93 ms/step; 246 code / 256 math)
-#   dflash2-16k      14,645 MiB  198.7 tok/s offline (14.74 ms/step; 276 code / 298 math; 12.37 GiB weights)
-#   dflash2-n7-16k   14,857 MiB  174.1 tok/s offline (17.59 ms/step; 260 code / 288 math; 12.37 GiB weights)
+# "server peak" is the launcher's VRAM budget for the profile on the Unbound checkpoint (2.92 bpw): the server's
+# measured peak (fdinfo) plus ~60 MiB the driver holds outside it. Host profiles measured 2026-12-12 (patches
+# 0001-0014, GDN spec replay) over the standard requests, a 640x480 image, sampled requests and a long needle:
+#   vision-mtp3-256k-host    fdinfo 14,577  137k needle 5/5 (44.9 s), follow-ups 1.2-1.3 s; 257k: 92.7 s, follow-ups 1.0 s
+#   vision-dflash2-256k-host fdinfo 14,618  137k needle 5/5 (42.9 s), follow-ups 2.6-2.7 s
+#   vision-dflash2-128k-host fdinfo 14,495  120k needle 5/5 (37.5 s), follow-ups 1.2-1.5 s
+#   vision-256k-host         fdinfo 14,246  137k needle 5/5 (43.1 s), follow-ups 2.0 s
+#   256k-host                fdinfo 14,207  137k needle 5/5 (42.9 s), follow-ups 2.0 s
+#   vision-mtp2-256k-host    fdinfo 14,520  137k needle 5/5 (44.9 s), follow-ups 1.3 s (measured 13 pages = 28 MiB under
+#                            the listed budget; the peak includes it)
+#   vision-mtp2-128k-host    fdinfo 14,345  120k needle 5/5 (39.4 s); likewise +28 MiB. At 1.02x (3 spare blocks) the
+#   mtp2-128k-host           fdinfo 14,281  follow-ups lost the prefix cache; 13 spare kept it (1.3-1.6 s). Speculative
+#                                           host budgets are the per-request need + 16 spare blocks (docs/QWEN4.md).
+# The GPU-only profiles (no -host) were sized on the stock checkpoint before 2026-12-12 and are listed at that peak
+# + 473 MiB for Unbound's heavier weights. mtp1-128k-host gave up the 31 GDN draft blocks (66 MiB) replay frees
+# (1.21x at 128k) and peaked at 14,226 MiB fdinfo over the standard requests; its budget allows ~130 MiB for a long prompt. The stock checkpoint (MODEL_DIR) peaks ~470 MiB below every listed value.
+# The speculative host profiles' KV budgets assume GDN spec replay (EXL3_GDN_SPEC_REPLAY, on by default), which
+# keeps one recurrent-state block per GDN layer instead of 1 + drafts; with it off they cannot hold the full context.
 # The headroom check allows the desktop 15,900 MiB minus the peak (card total 16,304 MiB).
 PROFILES=(
-  "vision-mtp3-256k-host    | 262144 |  660602880 | 14535 | octave_k3v4 | 0 | visionmtp3host2"
-  "vision-mtp2-256k-host    | 262144 |  629145600 | 14450 | octave_k3v4 | 0 | visionmtp2host2"
-  "vision-dflash2-256k-host | 262144 |  786432000 | 14535 | octave_k3v4 | 0 | visiondflash5host2"
-  "vision-dflash2-128k-host | 131072 |  725614592 | 14415 | octave_k3v4 | 0 | visiondflash5host2"
-  "vision-mtp2-128k-host    | 131072 |  574619648 | 14410 | octave_k3v4 | 0 | visionmtp2host2"
-  "256k-host        | 262144 |  566231040 | 14430 | octave_k3v4 | 0 | host2"
-  "mtp3-64k         |  65536 |  629145600 | 14861 | octave_k3v4 | 0 | mtp3"
-  "mtp2-64k         |  65536 |  629145600 | 14860 | octave_k3v4 | 0 | mtp2"
-  "mtp2-128k-host   | 131072 |  574619648 | 14410 | octave_k3v4 | 0 | mtp2host2"
-  "dflash2-16k      |  16384 |  680000000 | 14645 | octave_k3v4 | 0 | dflash5"
-  "dflash2-n7-16k   |  16384 |  870000000 | 14857 | octave_k3v4 | 0 | dflash7"
-  "mtp4-32k         |  32768 |  680000000 | 14948 | octave_k3v4 | 0 | mtp4"
-  "mtp1-64k         |  65536 |  629145600 | 14705 | octave_k3v4 | 0 | mtp1"
-  "mtp1-128k-host   | 131072 |  461373440 | 14944 | octave_k3v4 | 0 | mtp1host2"
-  "64k              |  65536 |  503316480 | 14270 | octave_k3v4 | 0 | text"
-  "128k             | 131072 |  943718400 | 14760 | octave_k3v4 | 0 | text"
-  "160k             | 163840 | 1205862400 | 14770 | octave_k3v4 | 0 | text"
-  "2x64k-host       |  65536 |  524288000 | 14800 | octave_k3v4 | 0 | duohost2"
-  "vision-256k-host | 262144 |  566231040 | 14550 | octave_k3v4 | 0 | visionstreamhost2"
-  "vision-32k       |  32768 |  314572800 | 14650 | octave_k3v4 | 0 | vision"
-  "vision-64k       |  65536 |  503316480 | 14380 | octave_k3v4 | 0 | visioncpu"
-  "vision-128k      | 131072 |  943718400 | 14830 | octave_k3v4 | 0 | visioncpu"
-  "fp8-48k          |  49152 |  704643072 | 14385 | fp8         | 0 | text"
+  "vision-mtp3-256k-host    | 262144 |  463470592 | 14645 | octave_k3v4 | 0 | visionmtp3host2"
+  "vision-mtp2-256k-host    | 262144 |  436731904 | 14610 | octave_k3v4 | 0 | visionmtp2host2"
+  "vision-dflash2-256k-host | 262144 |  450101248 | 14690 | octave_k3v4 | 0 | visiondflash5host2"
+  "vision-dflash2-128k-host | 131072 |  405536768 | 14560 | octave_k3v4 | 0 | visiondflash5host2"
+  "vision-mtp2-128k-host    | 131072 |  369885184 | 14440 | octave_k3v4 | 0 | visionmtp2host2"
+  "256k-host        | 262144 |  566231040 | 14280 | octave_k3v4 | 0 | host2"
+  "mtp3-64k         |  65536 |  629145600 | 15334 | octave_k3v4 | 0 | mtp3"
+  "mtp2-64k         |  65536 |  629145600 | 15333 | octave_k3v4 | 0 | mtp2"
+  "mtp2-128k-host   | 131072 |  369885184 | 14375 | octave_k3v4 | 0 | mtp2host2"
+  "dflash2-16k      |  16384 |  680000000 | 15118 | octave_k3v4 | 0 | dflash5"
+  "dflash2-n7-16k   |  16384 |  870000000 | 15330 | octave_k3v4 | 0 | dflash7"
+  "mtp4-32k         |  32768 |  680000000 | 15421 | octave_k3v4 | 0 | mtp4"
+  "mtp1-64k         |  65536 |  629145600 | 15178 | octave_k3v4 | 0 | mtp1"
+  "mtp1-128k-host   | 131072 |  392167424 | 14420 | octave_k3v4 | 0 | mtp1host2"
+  "64k              |  65536 |  503316480 | 14743 | octave_k3v4 | 0 | text"
+  "128k             | 131072 |  943718400 | 15233 | octave_k3v4 | 0 | text"
+  "160k             | 163840 | 1205862400 | 15243 | octave_k3v4 | 0 | text"
+  "2x64k-host       |  65536 |  524288000 | 15273 | octave_k3v4 | 0 | duohost2"
+  "vision-256k-host | 262144 |  566231040 | 14320 | octave_k3v4 | 0 | visionstreamhost2"
+  "vision-32k       |  32768 |  314572800 | 15123 | octave_k3v4 | 0 | vision"
+  "vision-64k       |  65536 |  503316480 | 14853 | octave_k3v4 | 0 | visioncpu"
+  "vision-128k      | 131072 |  943718400 | 15303 | octave_k3v4 | 0 | visioncpu"
+  "fp8-48k          |  49152 |  704643072 | 14858 | fp8         | 0 | text"
 )
-# Full 256k + vision + MTP-3 + prefix caching (L2-scratch HiSparse resolver) peaks at 14,367 MiB KFD
-# (14,533 MiB server_own), leaving ~1,365 MiB for the desktop (~1,533 MiB against KFD).
+# Full 256k + vision + MTP-3 + prefix caching peaks at 14,577 MiB (fdinfo) on Unbound, leaving ~1,255 MiB for the
+# desktop.
 DEFAULT_PROFILE=${DEFAULT_PROFILE:-vision-mtp3-256k-host}
 VRAM_LIMIT_MIB=15900
 CAPTURE_1='{"cudagraph_capture_sizes":[1]}'
@@ -260,7 +254,7 @@ if [ -n "${EXL3_HC_EXL3:-}" ] && [ "$EXL3_HC_EXL3" != "$HC" ]; then
 fi
 export EXL3_HC_EXL3=${EXL3_HC_EXL3:-$HC}
 
-MODEL_DIR=${MODEL_DIR:-$HOME/models/qwen4-35b-a3b-exl3-16gb}
+MODEL_DIR=${MODEL_DIR:-$HOME/models/qwen4-35b-a3b-unbound-exl3-16gb}
 export EXL3_EXT_DIR=${EXL3_EXT_DIR:-$HOME/models/exl3ext-main}
 VENV=${VENV:-$HERE/.venv-vllm}
 export VENV
@@ -268,7 +262,7 @@ export VENV
 [ -f "$MODEL_DIR/config.json" ] || { echo "model not found: $MODEL_DIR (set MODEL_DIR; download command in README.md)" >&2; exit 1; }
 if ! grep -q '"Qwen4MoeForConditionalGeneration"' "$MODEL_DIR/config.json"; then
   echo "warning: $MODEL_DIR is not a Qwen4MoeForConditionalGeneration checkpoint; these profiles are sized for" \
-    "Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB" >&2
+    "Luke6allo/Qwen4-35B-A3B-Unbound-EXL3-16GB" >&2
 fi
 if [[ $MODE == *mtp* ]] && [ ! -f "$MODEL_DIR/MTP_HEAD.txt" ]; then
   echo "note: $MODEL_DIR carries the checkpoint's original MTP head; Qwen's updated head (README step 2) accepts more drafts" >&2
@@ -302,8 +296,8 @@ vram_mib() {  # prints "<used> <total>" in MiB, or nothing if rocm-smi is unavai
   command -v rocm-smi >/dev/null || return 0
   rocm-smi --showmeminfo vram 2>/dev/null | awk '/Used Memory/ {u=$NF} /Total Memory/ {t=$NF} END {if (t) print int(u/1048576), int(t/1048576)}'
 }
-# Profile peak estimates are calibrated for Mia-AiLab's checkpoint (~13,130 MiB of non-HC, non-PLE, non-vision
-# weights). Denser EXL3 quants (e.g. 2.92 bpw Unbound: +473 MiB) raise the actual GPU peak by the weight delta.
+# Profile peaks are measured on the Unbound checkpoint (13,603 MiB of non-HC, non-PLE, non-vision weights). Denser
+# EXL3 quants raise the GPU peak by the weight delta; the stock Mia-AiLab checkpoint (13,130 MiB) peaks ~470 MiB lower.
 checkpoint_extra_vram_mib() {
   "$VENV/bin/python" - "$1" 2>/dev/null <<'PY' || echo 0
 import glob, json, os, struct, sys
@@ -319,7 +313,7 @@ for sf in glob.glob(os.path.join(d, "*.safetensors")):
                 or "hc_up" in k or "hc_down" in k or "hyper" in k):
             continue
         sz += v["data_offsets"][1] - v["data_offsets"][0]
-delta = int(round(sz / 1048576.0 - 13130.1))
+delta = int(round(sz / 1048576.0 - 13603.0))
 print(delta if delta > 32 else 0)
 PY
 }

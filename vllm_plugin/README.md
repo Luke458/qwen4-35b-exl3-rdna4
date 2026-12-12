@@ -12,7 +12,7 @@ checkpoints on RDNA4. It runs on two bases:
 It reuses the kernels of the pinned ROCm fork (`vendor/rocm_exl3`, plus `patches/exl3-fork/`). The plugin
 structure is adapted from [0xSero/exl3xpu](https://github.com/0xSero/exl3xpu) (MIT).
 
-Status: experimental. Tested with two checkpoints on one GPU: Mia-AiLab's Qwen4-35B-A3B EXL3 16 GB on vLLM main
+Status: experimental. The launcher defaults to the Unbound checkpoint (`Luke6allo/Qwen4-35B-A3B-Unbound-EXL3-16GB`, 2.92 bpw, updated MTP head included). Also tested with Mia-AiLab's Qwen4-35B-A3B EXL3 16 GB on vLLM main
 (text, reasoning and tool-call parsing; served with Qwen's updated MTP head spliced in, see
 [`docs/QWEN4.md`](../docs/QWEN4.md#checkpoint-upgrade-2026-12-08); the EXL3 codebook is read per module, so a
 `mul1` head loads into the `mcg` model) and GestaltLabs' Qwen3.8-27B EXL3
@@ -30,6 +30,7 @@ Status: experimental. Tested with two checkpoints on one GPU: Mia-AiLab's Qwen4-
 | `exl3rocm/w8a16_linear.py` | single-kernel Triton WMMA + completion-counter Split-K W8A16 group-128 INT8 linear and `M=1..3` `w8a16_rows_kernel` (`EXL3_W8A16_ROWS=1`) |
 | `exl3rocm/hc_decode.py` | fused hyper-connection `hc_up_mix` (per-row INT8 `EXL3_HC_UP_INT8=1`), deferred MoE combine + `hc_combine_norm`, and W8A16 G128 `hc_down` (`EXL3_HC_DOWN_INT8=1`) |
 | `exl3rocm/gdn_decode_fused.py` | single-launch Triton GDN decode (`EXL3_GDN_DECODE_FUSE=1`, `EXL3_GDN_DECODE_BA=1`): `in_proj_ba` + conv1d + delta-rule + gated RMSNorm with alignment-preserved HMA strides (0-byte spill) |
+| `exl3rocm/gdn_spec_replay.py` | GDN spec replay (`EXL3_GDN_SPEC_REPLAY=1`, one sequence with drafts): one recurrent-state slot per GDN layer instead of 1 + drafts; the fused decode kernel stores each draft's step inputs (k, v, decay, beta) in a per-layer ring and replays the accepted ones, and vLLM's prefix-cache state copies are rewritten to replay them (93 / 155 fewer KV blocks per 256k request with MTP-3 / DFlash2 `N=5`, +8-10% decode) |
 | `exl3rocm/gdn_spec_decode.py` | enables ROCm Triton `fused_gdn_decode_post_conv_mtp_triton` for FP16 speculative verification (`EXL3_GDN_SPEC_FUSE=1`) |
 | `exl3rocm/qsa_indexer_fused.py` | fused QSA indexer Q/K RMSNorm + MRoPE + compression + ring write (`EXL3_QSA_INDEXER_FUSE=1`) and `mul_sigmoid` output gate (`EXL3_QSA_GATE_FUSE=1`) |
 | `exl3rocm/vram_opt.py` | shared CUDA/HIP graph-capture stream (`EXL3_SHARED_CAPTURE_STREAM=1`) and top-k/top-p/sort installer |
@@ -95,24 +96,25 @@ Common flags: `--max-num-seqs 1 --max-num-batched-tokens 1024 --tokenizer-mode h
 --reasoning-parser qwen4 --enable-auto-tool-choice --tool-call-parser qwen4`, with `VLLM_USE_BREAKABLE_CUDAGRAPH=1`,
 `EXL3_EXPANDABLE_SEGMENTS=0`, `EXL3_HC_EXL3=0`, `HSA_SCRATCH_SINGLE_LIMIT=33554432`, `HIPBLASLT_WORKSPACE_SIZE=4096`
 (torch's hipBLASLt workspace per GEMM stream: 4 MiB instead of 76) and `EXL3_QSA_LOGITS_MIB=32`. All `*-host` profiles enable prefix caching and `"indexer_kv_dtype":"fp8"`; non-host profiles pass `--no-enable-prefix-caching`. Text profiles add `--language-model-only` and `EXL3_TEXT_ONLY=1`.
-"Peak" is the server's own VRAM (card peak minus desktop baseline; exact process `fdinfo` in brackets where measured); desktop headroom is `15,900 MiB − peak`.
+"Peak" is the launcher's VRAM budget on the Unbound checkpoint (2.92 bpw; measured process `fdinfo` in brackets, 2026-12-12 with GDN spec replay, over standard requests, an image, sampled requests and a 137k needle); desktop headroom is `15,900 MiB − peak`. GPU-only profiles were measured on the stock checkpoint before 2026-12-12 and are listed at that peak + 473 MiB; the stock checkpoint peaks ~470 MiB lower in every profile.
 
 | profile | KV flags | spec / mode flags | peak (fdinfo) | decode |
 |---|---|---|---:|---|
-| `vision-mtp3-256k-host` (default) | `octave_k3v4`, `262144`, `660602880` (`fp8` idx) | MTP-3, `[1,4]`, HiSparse 2 GiB host + PC, `device_buffer_size` 10880 (L2 resolver), streamed vision | 14,535 MiB (**14,367**; Unbound **14,841**) | **174–180 med** (**230–251 code** / **211 @ 137k**) |
-| `vision-mtp2-256k-host` | `octave_k3v4`, `262144`, `629145600` (`fp8` idx) | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6528, streamed vision | 14,450 MiB (**14,290**) | **180.6 tok/s** served (212 code, `bench_client.py`) |
-| `vision-dflash2-256k-host` | `octave_k3v4`, `262144`, `786432000` (`fp8` idx) | DFlash2 `N=5` INT8, `[1,6]`, HiSparse 2 GiB host + PC, `device_buffer_size` 13056 (L2 resolver), streamed vision | 14,535 MiB (**14,506**) | **157.1 tok/s** served (**222 code** / 180 @ 137k) |
-| `vision-dflash2-128k-host` | `octave_k3v4`, `131072`, `725614592` (`fp8` idx) | as above at 128k | ~14,415 MiB (Unbound **14,820**) | **277 code** / 176 @ 102k (Unbound `2.92 bpw`) |
-| `vision-mtp2-128k-host` | `octave_k3v4`, `131072`, `574619648` (`fp8` idx) | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6528, streamed vision | 14,410 MiB (**14,176**) | **180.2 tok/s** served (212 code) |
-| `mtp2-128k-host` | `octave_k3v4`, `131072`, `574619648` (`fp8` idx) | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6528 | ~14,410 MiB | ~180 tok/s served (text-only) |
-| `256k-host` | `octave_k3v4`, `262144`, `566231040` (`fp8` idx) | `--enable-prefix-caching`, HiSparse 2 GiB host, `[1]` | ~14,430 MiB | **129.3 tok/s** (short) |
-| `mtp3-64k` | `octave_k3v4`, `65536`, `629145600` | MTP-3, `[1,4]` | 14,861 MiB | **208.7 tok/s** offline (255 code / 269 math) |
-| `mtp2-64k` | `octave_k3v4`, `65536`, `629145600` | MTP-2, `[1,3]` | 14,860 MiB | **208.1 tok/s** offline (239 code / 245 math) |
-| `dflash2-16k` | `octave_k3v4`, `16384`, `680000000` | DFlash2 `N=5` INT8, `[1,6]` | 14,645 MiB | **198.7 tok/s** offline (**276 code / 298 math**) |
-| `dflash2-n7-16k` | `octave_k3v4`, `16384`, `870000000` | DFlash2 `N=7` INT8, `[1,8]` | 14,857 MiB | **174.1 tok/s** offline (260 code / 288 math) |
-| `mtp4-32k` | `octave_k3v4`, `32768`, `680000000` | MTP-4, `[1,5]` | 14,948 MiB | **199.8 tok/s** offline (246 code / 256 math) |
-| `64k` | `octave_k3v4`, `65536`, `503316480` | plain GPU-only, `[1]` | ~14,270 MiB | **137.6 tok/s** offline |
-| `fp8-48k` | `fp8`, `49152`, `704643072` | plain GPU-only, `[1]` | ~14,385 MiB | 8-bit KV alternative |
+| `vision-mtp3-256k-host` (default) | `octave_k3v4`, `262144`, `463470592` (`fp8` idx) | MTP-3, `[1,4]`, HiSparse 2 GiB host + PC, `device_buffer_size` 10880 (L2 resolver), streamed vision | 14,645 MiB (**14,577**) | **190.5 tok/s** served (**257 code**), 208.0 offline |
+| `vision-mtp2-256k-host` | `octave_k3v4`, `262144`, `436731904` (`fp8` idx) | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6528, streamed vision | 14,610 MiB (**14,520** at 28 MiB less KV) | **190.5 tok/s** served (233 code) |
+| `vision-dflash2-256k-host` | `octave_k3v4`, `262144`, `450101248` (`fp8` idx) | DFlash2 `N=5` INT8, `[1,6]`, HiSparse 2 GiB host + PC, `device_buffer_size` 13056 (L2 resolver), streamed vision | 14,690 MiB (**14,618**) | **188.5 tok/s** served (**278 code**), 182.1 offline |
+| `vision-dflash2-128k-host` | `octave_k3v4`, `131072`, `405536768` (`fp8` idx) | as above at 128k | 14,560 MiB (**14,495**) | **195.2 tok/s** served (287 code) |
+| `vision-mtp2-128k-host` | `octave_k3v4`, `131072`, `369885184` (`fp8` idx) | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6528, streamed vision | 14,440 MiB (**14,345** at 28 MiB less KV) | **190.4 tok/s** served (232 code) |
+| `mtp2-128k-host` | `octave_k3v4`, `131072`, `369885184` (`fp8` idx) | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6528 | 14,375 MiB (**14,281** at 28 MiB less KV) | **192.3 tok/s** served (242 code) |
+| `256k-host` | `octave_k3v4`, `262144`, `566231040` (`fp8` idx) | `--enable-prefix-caching`, HiSparse 2 GiB host, `[1]` | 14,280 MiB (**14,207**) | **124.8 tok/s** served, 136.9 offline |
+| `vision-256k-host` | `octave_k3v4`, `262144`, `566231040` (`fp8` idx) | as `256k-host`, streamed vision | 14,320 MiB (**14,246**) | **120.4 tok/s** served |
+| `mtp3-64k` | `octave_k3v4`, `65536`, `629145600` | MTP-3, `[1,4]` | 15,334 MiB | **208.7 tok/s** offline (stock) (255 code / 269 math) |
+| `mtp2-64k` | `octave_k3v4`, `65536`, `629145600` | MTP-2, `[1,3]` | 15,333 MiB | **208.1 tok/s** offline (stock) (239 code / 245 math) |
+| `dflash2-16k` | `octave_k3v4`, `16384`, `680000000` | DFlash2 `N=5` INT8, `[1,6]` | 15,118 MiB | **198.7 tok/s** offline (stock) (**276 code / 298 math**) |
+| `dflash2-n7-16k` | `octave_k3v4`, `16384`, `870000000` | DFlash2 `N=7` INT8, `[1,8]` | 15,330 MiB | **174.1 tok/s** offline (stock) (260 code / 288 math) |
+| `mtp4-32k` | `octave_k3v4`, `32768`, `680000000` | MTP-4, `[1,5]` | 15,421 MiB | **199.8 tok/s** offline (stock) (246 code / 256 math) |
+| `64k` | `octave_k3v4`, `65536`, `503316480` | plain GPU-only, `[1]` | ~14,743 MiB | **137.6 tok/s** offline (stock) |
+| `fp8-48k` | `fp8`, `49152`, `704643072` | plain GPU-only, `[1]` | ~14,858 MiB | 8-bit KV alternative |
 
 HiSparse with MTP-3 & DFlash2: stock vLLM's residency resolver needs `4 * (2 * (rows * 2,051 + 1) + 3 * ceil(ring / 32) + 7) + 2 * ring`
 bytes of LDS per block (`rows` = decode query length, `ring` = `hisparse_config.device_buffer_size`), which on 64 KiB
@@ -183,6 +185,7 @@ Qwen4 switches (defaults in parentheses):
   because after each `empty_cache` later prefill steps leave ~4 MiB more VRAM outside torch (docs/QWEN4.md);
 - decode fusions, all on by default (`=0` restores vLLM's path; measurements in docs/QWEN4.md, "Decode fusions" & "Fewer nodes per layer"):
   `EXL3_GDN_DECODE_FUSE` + `EXL3_GDN_DECODE_BA` (single-launch Triton GDN conv1d + delta-rule + gated RMSNorm + `in_proj_ba` with alignment-preserved HMA strides),
+  `EXL3_GDN_SPEC_REPLAY` (one GDN recurrent state per layer during speculative decoding, accepted drafts replayed from a ring; the speculative host profiles' KV budgets assume it, so with `=0` they no longer hold the full context),
   `EXL3_MOE_DECODE` + `EXL3_MOE_DEFER_COMBINE` (Qwen4 MoE layer at up to 8 tokens, deferring combine into `hc_combine_norm`; `EXL3_MOE_FUSED_COMBINE` covers the plain MoE path too),
   `EXL3_W8A16_ROWS` (`M=1..3` row-parallel W8A16 kernel for `hc_down`),
   `EXL3_GEMMA_NORM` (GemmaRMSNorm without residual as one Triton kernel), `EXL3_FUSED_QK_NORM` (vLLM's fused q/k
