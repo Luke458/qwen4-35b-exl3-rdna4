@@ -1,0 +1,691 @@
+diff --git a/exllamav3/exllamav3_ext/bindings.cpp b/exllamav3/exllamav3_ext/bindings.cpp
+index f1bd6da..9270b88 100644
+--- a/exllamav3/exllamav3_ext/bindings.cpp
++++ b/exllamav3/exllamav3_ext/bindings.cpp
+@@ -172,6 +172,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+     m.def("exl3_mgemv_dedup", &exl3_mgemv_dedup, "exl3_mgemv_dedup");
+     m.def("exl3_mgemv_dedup_shared_supported", &exl3_mgemv_dedup_shared_supported, "exl3_mgemv_dedup_shared_supported");
+     m.def("exl3_mgemv_dedup_shared_max_t", &exl3_mgemv_dedup_shared_max_t, "exl3_mgemv_dedup_shared_max_t");
++    m.def("exl3_moe_prefill", &exl3_moe_prefill, "exl3_moe_prefill");
++    m.def("exl3_moe_route", &exl3_moe_route, "exl3_moe_route");
+     m.def("exl3_mgemv_dedup_shared", &exl3_mgemv_dedup_shared, "exl3_mgemv_dedup_shared");
+ #endif
+     m.def("exl3_gemm_num_kernel_shapes", &exl3_gemm_num_kernel_shapes, "exl3_gemm_num_kernel_shapes");
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemv_mr.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemv_mr.cuh
+index 099ca4c..28730c2 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemv_mr.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemv_mr.cuh
+@@ -84,6 +84,13 @@ bool exl3_mgemv_dedup
+ // and runs the shared expert alongside the deduplicated routed experts in 2 launches total.
+ bool exl3_mgemv_dedup_shared_supported(int k, int n, int K_r, int K_s, bool mcg, bool mul1);
+ int exl3_mgemv_dedup_shared_max_t(int hidden, int intermediate);
++void exl3_moe_route(const at::Tensor& ids, const at::Tensor& order, const at::Tensor& starts, const at::Tensor& counts,
++                    const at::Tensor& work);
++bool exl3_moe_prefill(const at::Tensor& x, const at::Tensor& order, const at::Tensor& starts, const at::Tensor& counts,
++                      const at::Tensor& work, const at::Tensor& ptr_g, const at::Tensor& ptr_u, const at::Tensor& ptr_d,
++                      const at::Tensor& suh_g, const at::Tensor& svh_g, const at::Tensor& suh_u, const at::Tensor& svh_u,
++                      const at::Tensor& suh_d, const at::Tensor& svh_d, const at::Tensor& w, const at::Tensor& act,
++                      const at::Tensor& acc, int Kg, int Ku, int Kd, bool mcg, bool mul1, double act_limit);
+ 
+ bool exl3_mgemv_dedup_shared
+ (
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_moe_prefill_rdna.hip b/exllamav3/exllamav3_ext/rocm/quant/exl3_moe_prefill_rdna.hip
+new file mode 100644
+index 0000000..00df8cd
+--- /dev/null
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_moe_prefill_rdna.hip
+@@ -0,0 +1,654 @@
++// MoE prefill kernels (patch 0014), in their own unit: see the section comment below. Small helpers shared with
++// exl3_mgemv_rdna.hip (WMMA vector types, silu) are repeated here as identical inline definitions.
++
++#include <cuda_fp16.h>
++#include <ATen/Tensor.h>
++#include <c10/cuda/CUDAGuard.h>
++#include <ATen/cuda/CUDAContext.h>
++#include "../../util.h"
++#include "../../util.cuh"
++#include "exl3_mgemv_rdna.hip.h"
++#include "exl3_gemv_kernel_rdna.hip.h"
++
++#include <cstdlib>
++#include <array>
++#include <string>
++
++typedef _Float16 exl3_wm_h8 __attribute__((ext_vector_type(8)));
++typedef float exl3_wm_f8 __attribute__((ext_vector_type(8)));
++typedef uint32_t exl3_wm_u4 __attribute__((ext_vector_type(4)));
++
++#if defined(__gfx1200__) || defined(__gfx1201__)
++#define EXL3_PF_WMMA 1
++#else
++#define EXL3_PF_WMMA 0
++#endif
++
++#define EXL3_PF_APAD 136   // LDS row stride (halves) of a rotated chunk: 68 dwords, WMMA A reads of 16 rows hit distinct banks
++
++__device__ __forceinline__ half2 exl3_pf_silu_mul(half2 x2, half2 y2, const float act_limit)
++{
++    // as act_mul_kernel_h<ACT_SILU> (silu_mul)
++    const half2 one = __float2half2_rn(1.0f);
++    x2 = __hmul2(x2, h2rcp(__hadd2(one, h2exp(__hneg2(x2)))));
++    if (act_limit != 0.0f)
++    {
++        y2 = __hmax2(y2, __float2half2_rn(-act_limit));
++        y2 = __hmin2(y2, __float2half2_rn(act_limit));
++        x2 = __hmin2(x2, __float2half2_rn(act_limit));
++    }
++    return __hmul2(x2, y2);
++}
++
++// =============================================================================
++// MoE prefill (patch 0014): a whole MoE layer's routed experts for a prefill chunk in two launches, the weights
++// decoded from their trellis in registers and multiplied with gfx12 WMMA (no fp16 weight copy, no per-group
++// launches). exl3_moe_route (or the host) sorts the assignments by expert (order: sorted position -> assignment
++// a = token * top_k + j) and lists work items (expert, first row) of up to 64 rows; one block per (column segment,
++// work item).
++// - exl3_moe_prefill_gu_kernel: 16 warps over 128 * NT columns of gate and of up: warp w < 8 gate tiles
++//   seg * 8 NT + 8 t + w (t < NT), w >= 8 the same up tiles. Per 128-element K chunk each warp rotates 8 of the 64
++//   token rows (x * suh, Hadamard, as had_hf_r_128_inner<true, false>) into LDS for its matrix while the next
++//   chunk's rows and trellis words are in flight; each decoded tile serves all M tiles. The next chunk's words are
++//   copied into the current buffer after each chunk, so both buffers are indexed statically and stay in registers
++//   (a runtime-selected buffer pointer made LLVM keep both plus selects: 256 VGPRs and scratch spills; unrolling two
++//   chunks per trip also worked but doubled the code). Epilogue per 128 columns: output Hadamard * svh for
++//   gate and up (fp16, as had_r_128_batch), silu(gate) * up (as silu_mul), then down's input rotation; writes
++//   act [A, I] in sorted position order.
++// - exl3_moe_prefill_down_kernel: 8 warps over act rows (already rotated), 128 columns; epilogue: output Hadamard
++//   * svh and the routing weight in fp32 (as the seg kernel's routed down output), added into acc [M, H] in 2^-32
++//   fixed point with int64 atomics (exact and
++//   order-free, so the output does not depend on the order of rows within an expert).
++// No kernel here uses scratch: ROCr sizes a scratch allocation for every wave the device can hold and keeps it.
++// Operand layouts as exl3_seg_kloop's MODE 0. Rows past the expert's count are zeros and never stored.
++// =============================================================================
++
++struct Exl3MoePrefillArgs
++{
++    const half* x;                 // [M, H] token rows
++    const int* order;              // [A] sorted position -> assignment
++    const int* starts;             // [E] first sorted position of each expert
++    const int* counts;             // [E]
++    const int2* work;              // [n_work] (expert, first row within the expert)
++    const uint16_t* const* B_g;    // [E] trellis addresses
++    const uint16_t* const* B_u;
++    const uint16_t* const* B_d;
++    const half* suh_g;             // [E, H]
++    const half* svh_g;             // [E, I]
++    const half* suh_u;
++    const half* svh_u;
++    const half* suh_d;             // [E, I]
++    const half* svh_d;             // [E, H]
++    const float* w;                // [A] routing weight per assignment
++    half* act;                     // [A, I]
++    unsigned long long* acc;       // [M, H] int64, 2^-32 fixed point
++    int H;
++    int I;
++    int top_k;
++    float act_limit;
++};
++
++#define EXL3_PF_MT 4   // 16-row M tiles per block
++#define EXL3_PF_GU_NT 2  // gate/up column tiles per warp: a block covers 128 * NT columns of each (I % (128 * NT) == 0)
++
++// One warp's 8 tiles (column tile tn, k-tiles 8 kc .. 8 kc + 7) of the trellis words, for the next chunk
++template <int bits, int cb>
++__device__ __forceinline__ void exl3_pf_words(const __amdgpu_buffer_rsrc_t rsrc, const int kc, const int n_tiles,
++                                              const int tn, const int lane, uint32_t* dst)
++{
++    constexpr int NW = (bits <= 4) ? 2 : 4;
++    #pragma unroll
++    for (int j = 0; j < 8; ++j)
++    {
++        Exl3BufWords bw { rsrc, ((uint32_t) (kc * 8 + j) * (uint32_t) n_tiles + (uint32_t) tn) * (32u * bits) };
++        int c = 0;
++        FragB f0, f1;
++        dq_dispatch<bits, cb>(Exl3WordRec { bw, dst + j * NW, &c }, lane << 3, f0, f1);
++    }
++}
++
++// One warp's 8 tiles of a K chunk against the block's rows in LDS (arow: row n, k offset 4h)
++template <int bits, int cb>
++__device__ __forceinline__ void exl3_pf_chunk(const uint32_t* words, const half* arow, const int rows, const int lane,
++                                              exl3_wm_f8 (&acc)[EXL3_PF_MT])
++{
++#if EXL3_PF_WMMA
++    constexpr int NW = (bits <= 4) ? 2 : 4;
++    const int h = lane >> 4;
++    const int n = lane & 15;
++    const bool hi = n >= 8;
++    const int src0 = 4 * (n & 7) + 2 * h;
++    const int addr_a = (hi ? src0 + 1 : src0) * 4;
++    const int addr_b = (hi ? src0 : src0 + 1) * 4;
++    const bool even = (lane & 1) == 0;
++    #pragma unroll
++    for (int j = 0; j < 8; ++j)
++    {
++        int c = 0;
++        FragB f0, f1;
++        dq_dispatch<bits, cb>(Exl3WordSeq { words + j * NW, &c }, lane << 3, f0, f1);
++        const int f00 = __builtin_bit_cast(int, f0[0]), f01 = __builtin_bit_cast(int, f0[1]);
++        const int f10 = __builtin_bit_cast(int, f1[0]), f11 = __builtin_bit_cast(int, f1[1]);
++        const int va0 = __builtin_amdgcn_ds_bpermute(addr_a, even ? f00 : f10);
++        const int vb0 = __builtin_amdgcn_ds_bpermute(addr_b, even ? f10 : f00);
++        const int va1 = __builtin_amdgcn_ds_bpermute(addr_a, even ? f01 : f11);
++        const int vb1 = __builtin_amdgcn_ds_bpermute(addr_b, even ? f11 : f01);
++        exl3_wm_u4 bq;
++        bq[0] = (uint32_t) (hi ? vb0 : va0);
++        bq[1] = (uint32_t) (hi ? va0 : vb0);
++        bq[2] = (uint32_t) (hi ? vb1 : va1);
++        bq[3] = (uint32_t) (hi ? va1 : vb1);
++        #pragma unroll
++        for (int m = 0; m < EXL3_PF_MT; ++m)
++        {
++            if (16 * m < rows)
++            {
++                const half* ar = arow + 16 * m * EXL3_PF_APAD + 16 * j;
++                const uint2 alo = *reinterpret_cast<const uint2*>(ar);
++                const uint2 ahi = *reinterpret_cast<const uint2*>(ar + 8);
++                exl3_wm_u4 aq;
++                aq[0] = alo.x; aq[1] = alo.y; aq[2] = ahi.x; aq[3] = ahi.y;
++                acc[m] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(__builtin_bit_cast(exl3_wm_h8, aq),
++                                                                          __builtin_bit_cast(exl3_wm_h8, bq), acc[m]);
++            }
++        }
++    }
++#endif
++}
++
++// As exl3_pf_chunk for NT column tiles per warp: each A fragment is read from LDS once and multiplied into every tile
++template <int bits, int cb, int NT>
++__device__ __forceinline__ void exl3_pf_chunk_nt(const uint32_t (&words)[NT][8 * ((bits <= 4) ? 2 : 4)], const half* arow,
++                                                 const int rows, const int lane, exl3_wm_f8 (&acc)[NT][EXL3_PF_MT])
++{
++#if EXL3_PF_WMMA
++    constexpr int NW = (bits <= 4) ? 2 : 4;
++    const int h = lane >> 4;
++    const int n = lane & 15;
++    const bool hi = n >= 8;
++    const int src0 = 4 * (n & 7) + 2 * h;
++    const int addr_a = (hi ? src0 + 1 : src0) * 4;
++    const int addr_b = (hi ? src0 : src0 + 1) * 4;
++    const bool even = (lane & 1) == 0;
++    #pragma unroll
++    for (int j = 0; j < 8; ++j)
++    {
++        exl3_wm_u4 bq[NT];
++        #pragma unroll
++        for (int tt = 0; tt < NT; ++tt)
++        {
++            int c = 0;
++            FragB f0, f1;
++            dq_dispatch<bits, cb>(Exl3WordSeq { words[tt] + j * NW, &c }, lane << 3, f0, f1);
++            const int f00 = __builtin_bit_cast(int, f0[0]), f01 = __builtin_bit_cast(int, f0[1]);
++            const int f10 = __builtin_bit_cast(int, f1[0]), f11 = __builtin_bit_cast(int, f1[1]);
++            const int va0 = __builtin_amdgcn_ds_bpermute(addr_a, even ? f00 : f10);
++            const int vb0 = __builtin_amdgcn_ds_bpermute(addr_b, even ? f10 : f00);
++            const int va1 = __builtin_amdgcn_ds_bpermute(addr_a, even ? f01 : f11);
++            const int vb1 = __builtin_amdgcn_ds_bpermute(addr_b, even ? f11 : f01);
++            bq[tt][0] = (uint32_t) (hi ? vb0 : va0);
++            bq[tt][1] = (uint32_t) (hi ? va0 : vb0);
++            bq[tt][2] = (uint32_t) (hi ? vb1 : va1);
++            bq[tt][3] = (uint32_t) (hi ? va1 : vb1);
++        }
++        #pragma unroll
++        for (int m = 0; m < EXL3_PF_MT; ++m)
++        {
++            if (16 * m < rows)
++            {
++                const half* ar = arow + 16 * m * EXL3_PF_APAD + 16 * j;
++                const uint2 alo = *reinterpret_cast<const uint2*>(ar);
++                const uint2 ahi = *reinterpret_cast<const uint2*>(ar + 8);
++                exl3_wm_u4 aq;
++                aq[0] = alo.x; aq[1] = alo.y; aq[2] = ahi.x; aq[3] = ahi.y;
++                #pragma unroll
++                for (int tt = 0; tt < NT; ++tt)
++                    acc[tt][m] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(__builtin_bit_cast(exl3_wm_h8, aq),
++                                                                                  __builtin_bit_cast(exl3_wm_h8, bq[tt]), acc[tt][m]);
++            }
++        }
++    }
++#endif
++}
++
++// A warp's accumulators to red[r][128] (fp32), column tile wl of the segment
++__device__ __forceinline__ void exl3_pf_spill(const exl3_wm_f8 (&acc)[EXL3_PF_MT], float* red, const int wl,
++                                              const int rows, const int lane)
++{
++    const int h = lane >> 4;
++    const int n = lane & 15;
++    #pragma unroll
++    for (int m = 0; m < EXL3_PF_MT; ++m)
++    {
++        #pragma unroll
++        for (int i = 0; i < 8; ++i)
++        {
++            const int r = 16 * m + i + 8 * h;
++            if (r < rows) red[r * 128 + wl * 16 + n] = acc[m][i];
++        }
++    }
++}
++
++// Output rotation of one 128-column row held 4 per lane (fp32 sums): fp16, Hadamard, * r_scale, fp16, * svh
++// (the seg kernel's fp16 epilogue, as had_hf_r_128_inner<false, true>)
++__device__ __forceinline__ half4 exl3_pf_had_out(const float4 s, const half4 sv, const int lane)
++{
++    constexpr float rs = 0.088388347648f;
++    const half2 lo = __floats2half2_rn(s.x, s.y);
++    const half2 hi = __floats2half2_rn(s.z, s.w);
++    const float v0 = __low2float(lo), v1 = __high2float(lo), v2 = __low2float(hi), v3 = __high2float(hi);
++    const float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
++    float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
++    shuffle_had_f4x32(h0, h1, h2, h3, lane);
++    half4 o;
++    o.x = __hmul2(__floats2half2_rn(h0 * rs, h1 * rs), sv.x);
++    o.y = __hmul2(__floats2half2_rn(h2 * rs, h3 * rs), sv.y);
++    return o;
++}
++
++template <int bits, int cb, int NT>
++__global__
++__launch_bounds__(512)
++void exl3_moe_prefill_gu_kernel(const Exl3MoePrefillArgs p)
++{
++#if EXL3_PF_WMMA
++    constexpr int NW = (bits <= 4) ? 2 : 4;
++    constexpr float rs = 0.088388347648f;
++    const int seg = blockIdx.x;                // 128 * NT columns of gate and of up
++    const int2 wk = p.work[blockIdx.y];
++    const int e = wk.x;
++    if (e < 0) return;
++    const int rows = min(16 * EXL3_PF_MT, p.counts[e] - wk.y);
++    const int pos0 = p.starts[e] + wk.y;
++    const int warp = __builtin_amdgcn_readfirstlane(threadIdx.x / 32);
++    const int lane = threadIdx.x % 32;
++    const bool is_up = warp >= 8;
++    const int wl = warp & 7;
++    const int n_tiles = p.I / 16;
++    const int col0 = seg * 128 * NT;           // warp tile tt: columns col0 + 128 tt + 16 wl
++    const __amdgpu_buffer_rsrc_t rsrc = exl3_make_rsrc(is_up ? p.B_u[e] : p.B_g[e]);
++    const half* suh = (is_up ? p.suh_u : p.suh_g) + (int64_t) e * p.H;
++
++    __shared__ __align__(16) char smem[49152];
++    half* sa = (half*) smem + (is_up ? 16 * EXL3_PF_MT * EXL3_PF_APAD : 0);
++
++    // this warp rotates rows 8 wl .. 8 wl + 7 of its matrix: uniform byte offsets of their token rows in x (buffer
++    // loads with the row in an SGPR, so no per-lane 64-bit addresses are kept), rows past the expert's count read
++    // row 0 and are zeroed
++    const __amdgpu_buffer_rsrc_t xr = exl3_make_rsrc(p.x);
++    uint32_t xoff[8];
++    uint32_t live = 0;
++    #pragma unroll
++    for (int q = 0; q < 8; ++q)
++    {
++        const int r = 8 * wl + q;
++        const int tk = r < rows ? p.order[pos0 + r] / p.top_k : -1;
++        xoff[q] = __builtin_amdgcn_readfirstlane(tk < 0 ? 0u : (uint32_t) tk * (uint32_t) p.H * 2u);
++        live |= (tk >= 0 ? 1u : 0u) << q;
++    }
++    live = __builtin_amdgcn_readfirstlane(live);
++    half4 v[8];
++    half4 sc;
++    auto xload = [&](const int kc)
++    {
++        const uint32_t vo = (uint32_t) kc * 256u + (uint32_t) lane * 8u;
++        #pragma unroll
++        for (int q = 0; q < 8; ++q)
++        {
++            auto r = __builtin_amdgcn_raw_buffer_load_b64(xr, vo, xoff[q], 0);
++            if (!(live & (1u << q))) r = decltype(r) { 0u, 0u };
++            v[q] = __builtin_bit_cast(half4, r);
++        }
++        sc = ((const half4*) (suh + kc * 128))[lane];
++    };
++
++    uint32_t wa[NT][8 * NW], wb[NT][8 * NW];
++    exl3_wm_f8 acc[NT][EXL3_PF_MT];
++    #pragma unroll
++    for (int tt = 0; tt < NT; ++tt)
++        #pragma unroll
++        for (int m = 0; m < EXL3_PF_MT; ++m) acc[tt][m] = exl3_wm_f8 {};
++    auto words = [&](const int kc, uint32_t (&dst)[NT][8 * NW])
++    {
++        #pragma unroll
++        for (int tt = 0; tt < NT; ++tt)
++            exl3_pf_words<bits, cb>(rsrc, kc, n_tiles, col0 / 16 + 8 * tt + wl, lane, dst[tt]);
++    };
++
++    const int nch = p.H / 128;
++    const half* arow = sa + (lane & 15) * EXL3_PF_APAD + 4 * (lane >> 4);
++    // one K chunk: rotate its rows into LDS, start the next chunk's loads, multiply (cur / nxt are fixed arrays,
++    // nxt copied into cur after each chunk, so the word buffers stay in registers without selects)
++    auto step = [&](const int kc, const uint32_t (&cur)[NT][8 * NW], uint32_t (&nxt)[NT][8 * NW])
++    {
++        __syncthreads();
++        #pragma unroll
++        for (int q = 0; q < 8; ++q) exl3_had_r_128_vals(v[q], sc, sa + (8 * wl + q) * EXL3_PF_APAD, lane, rs);
++        __syncthreads();
++        if (kc + 1 < nch)
++        {
++            xload(kc + 1);
++            words(kc + 1, nxt);
++        }
++        exl3_pf_chunk_nt<bits, cb, NT>(cur, arow, rows, lane, acc);
++    };
++    xload(0);
++    words(0, wa);
++    for (int kc = 0; kc < nch; ++kc)
++    {
++        step(kc, wa, wb);
++        #pragma unroll
++        for (int tt = 0; tt < NT; ++tt)
++            #pragma unroll
++            for (int i = 0; i < 8 * NW; ++i) wa[tt][i] = wb[tt][i];
++    }
++
++    // epilogue, per 128-column part tt: red [64][128] fp32 at 0, the gate rows (fp16, rotated) at 32 KiB
++    float* red = (float*) smem;
++    half* g16 = (half*) (smem + 32768);
++    #pragma unroll
++    for (int tt = 0; tt < NT; ++tt)
++    {
++        const int c0 = col0 + 128 * tt;
++        __syncthreads();
++        if (!is_up) exl3_pf_spill(acc[tt], red, wl, rows, lane);
++        __syncthreads();
++        const half4 svg = ((const half4*) (p.svh_g + (int64_t) e * p.I + c0))[lane];
++        for (int r = warp; r < rows; r += 16)
++            ((half4*) (g16 + r * 128))[lane] = exl3_pf_had_out(((const float4*) (red + r * 128))[lane], svg, lane);
++        __syncthreads();
++        if (is_up) exl3_pf_spill(acc[tt], red, wl, rows, lane);
++        __syncthreads();
++        const half4 svu = ((const half4*) (p.svh_u + (int64_t) e * p.I + c0))[lane];
++        const half4 sud = ((const half4*) (p.suh_d + (int64_t) e * p.I + c0))[lane];
++        for (int r = warp; r < rows; r += 16)
++        {
++            const half4 u = exl3_pf_had_out(((const float4*) (red + r * 128))[lane], svu, lane);
++            const half4 g = ((const half4*) (g16 + r * 128))[lane];
++            half4 a;
++            a.x = exl3_pf_silu_mul(g.x, u.x, p.act_limit);
++            a.y = exl3_pf_silu_mul(g.y, u.y, p.act_limit);
++            exl3_had_r_128_vals(a, sud, p.act + (int64_t) (pos0 + r) * p.I + c0, lane, rs);
++        }
++    }
++#endif
++}
++
++template <int bits, int cb>
++__global__
++__launch_bounds__(256)
++void exl3_moe_prefill_down_kernel(const Exl3MoePrefillArgs p)
++{
++#if EXL3_PF_WMMA
++    constexpr int NW = (bits <= 4) ? 2 : 4;
++    const int seg = blockIdx.x;
++    const int2 wk = p.work[blockIdx.y];
++    const int e = wk.x;
++    if (e < 0) return;
++    const int rows = min(16 * EXL3_PF_MT, p.counts[e] - wk.y);
++    const int pos0 = p.starts[e] + wk.y;
++    const int warp = __builtin_amdgcn_readfirstlane(threadIdx.x / 32);
++    const int lane = threadIdx.x % 32;
++    const int n_tiles = p.H / 16;
++    const int tn = seg * 8 + warp;
++    const __amdgpu_buffer_rsrc_t rsrc = exl3_make_rsrc(p.B_d[e]);
++
++    __shared__ __align__(16) char smem[32768];
++    half* sa = (half*) smem;
++    const int lr = threadIdx.x >> 2;           // staging: thread t loads 32 halves of row t / 4
++    const int lc = (threadIdx.x & 3) * 32;
++    const half* arow_g = p.act + (int64_t) (pos0 + lr) * p.I + lc;
++    uint4 av[4];
++    auto gload = [&](const int kc)
++    {
++        #pragma unroll
++        for (int q = 0; q < 4; ++q)
++            av[q] = (lr < rows) ? reinterpret_cast<const uint4*>(arow_g + kc * 128)[q] : make_uint4(0, 0, 0, 0);
++    };
++
++    uint32_t wa[8 * NW], wb[8 * NW];
++    exl3_wm_f8 acc[EXL3_PF_MT];
++    #pragma unroll
++    for (int m = 0; m < EXL3_PF_MT; ++m) acc[m] = exl3_wm_f8 {};
++
++    const int nch = p.I / 128;
++    const half* arow = sa + (lane & 15) * EXL3_PF_APAD + 4 * (lane >> 4);
++    auto step = [&](const int kc, const uint32_t (&cur)[8 * NW], uint32_t (&nxt)[8 * NW])
++    {
++        __syncthreads();
++        uint4* dst = reinterpret_cast<uint4*>(sa + lr * EXL3_PF_APAD + lc);
++        #pragma unroll
++        for (int q = 0; q < 4; ++q) dst[q] = av[q];
++        __syncthreads();
++        if (kc + 1 < nch)
++        {
++            gload(kc + 1);
++            exl3_pf_words<bits, cb>(rsrc, kc + 1, n_tiles, tn, lane, nxt);
++        }
++        exl3_pf_chunk<bits, cb>(cur, arow, rows, lane, acc);
++    };
++    gload(0);
++    exl3_pf_words<bits, cb>(rsrc, 0, n_tiles, tn, lane, wa);
++    for (int kc = 0; kc < nch; ++kc)
++    {
++        step(kc, wa, wb);
++        #pragma unroll
++        for (int i = 0; i < 8 * NW; ++i) wa[i] = wb[i];
++    }
++
++    __syncthreads();
++    float* red = (float*) smem;
++    exl3_pf_spill(acc, red, warp, rows, lane);
++    __syncthreads();
++    const half4 sv = ((const half4*) (p.svh_d + (int64_t) e * p.H + seg * 128))[lane];
++    for (int r = warp; r < rows; r += 8)
++    {
++        const int a = __builtin_amdgcn_readfirstlane(p.order[pos0 + r]);
++        const float wr = p.w[a];
++        // fp32 through the Hadamard, scale and weight, like the decode kernels' routed down output (f32_out)
++        const float4 s = ((const float4*) (red + r * 128))[lane];
++        const float s0 = s.x + s.y, d0 = s.x - s.y, s1 = s.z + s.w, d1 = s.z - s.w;
++        float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
++        shuffle_had_f4x32(h0, h1, h2, h3, lane);
++        constexpr float rs = 0.088388347648f;
++        unsigned long long* dst = p.acc + (int64_t) (a / p.top_k) * p.H + seg * 128 + 4 * lane;
++        const float f[4] = { h0 * rs * __low2float(sv.x), h1 * rs * __high2float(sv.x),
++                             h2 * rs * __low2float(sv.y), h3 * rs * __high2float(sv.y) };
++        #pragma unroll
++        for (int c = 0; c < 4; ++c)
++        {
++            const long long q = (long long) (f[c] * wr * 4294967296.0f);
++            __hip_atomic_fetch_add(dst + c, (unsigned long long) q, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++        }
++    }
++#endif
++}
++
++// Routing for exl3_moe_prefill on the device (no host sync): one block counts the assignments per expert in LDS,
++// scans the counts, scatters each assignment a = token * top_k + j to its expert's next sorted position (order within
++// an expert is arbitrary: rows are independent in the kernels and the fixed-point combine is exact, so the result
++// does not depend on it) and lists the work items (expert, first row) of up to 64 rows, padded to max_work with
++// expert -1 (those blocks exit at once).
++#define EXL3_ROUTE_THREADS 1024
++__global__
++__launch_bounds__(EXL3_ROUTE_THREADS)
++void exl3_moe_route_kernel(const int* __restrict__ ids, int* __restrict__ order, int* __restrict__ starts,
++                           int* __restrict__ counts, int2* __restrict__ work, const int A, const int E,
++                           const int max_work)
++{
++    extern __shared__ int rsm[];
++    int* cnt = rsm;              // [E]
++    int* pos = rsm + E;          // [E]
++    int* ws = rsm + 2 * E;       // [E + 1] work item scan
++    const int t = threadIdx.x;
++    for (int e = t; e < E; e += EXL3_ROUTE_THREADS) cnt[e] = 0;
++    __syncthreads();
++    for (int a = t; a < A; a += EXL3_ROUTE_THREADS) atomicAdd(&cnt[ids[a]], 1);
++    __syncthreads();
++    if (t == 0)
++    {
++        int s = 0, w = 0;
++        for (int e = 0; e < E; ++e)
++        {
++            const int c = cnt[e];
++            pos[e] = s;
++            ws[e] = w;
++            s += c;
++            w += (c + 63) / 64;
++        }
++        ws[E] = w;
++    }
++    __syncthreads();
++    for (int e = t; e < E; e += EXL3_ROUTE_THREADS)
++    {
++        starts[e] = pos[e];
++        counts[e] = cnt[e];
++        for (int i = 0, w = ws[e]; i < cnt[e]; i += 64, ++w) work[w] = make_int2(e, i);
++    }
++    for (int w = ws[E] + t; w < max_work; w += EXL3_ROUTE_THREADS) work[w] = make_int2(-1, 0);
++    __syncthreads();
++    for (int a = t; a < A; a += EXL3_ROUTE_THREADS) order[atomicAdd(&pos[ids[a]], 1)] = a;
++}
++
++#define __(i, cb) exl3_moe_prefill_gu_kernel<i, cb, EXL3_PF_GU_NT>
++constexpr auto exl3_moe_prefill_gu_instances = std::array
++{
++    __(2, 0), __(3, 0), __(4, 0),
++    __(2, 1), __(3, 1), __(4, 1),
++    __(2, 2), __(3, 2), __(4, 2)
++};
++#undef __
++#define __(i, cb) exl3_moe_prefill_down_kernel<i, cb>
++constexpr auto exl3_moe_prefill_down_instances = std::array
++{
++    __(2, 0), __(3, 0), __(4, 0),
++    __(2, 1), __(3, 1), __(4, 1),
++    __(2, 2), __(3, 2), __(4, 2)
++};
++#undef __
++
++/*
++Device routing for exl3_moe_prefill: ids int32 [A] expert per assignment (a = token * top_k + j) -> order int32 [A],
++starts, counts int32 [E], work int32 [max_work, 2] ((expert, first row) items of up to 64 rows, then expert -1).
++max_work >= A / 64 + min(A, E) always suffices.
++*/
++void exl3_moe_route
++(
++    const at::Tensor& ids,
++    const at::Tensor& order,
++    const at::Tensor& starts,
++    const at::Tensor& counts,
++    const at::Tensor& work
++)
++{
++    TORCH_CHECK_DTYPE(ids, kInt);
++    TORCH_CHECK_DTYPE(order, kInt);
++    TORCH_CHECK_DTYPE(starts, kInt);
++    TORCH_CHECK_DTYPE(counts, kInt);
++    TORCH_CHECK_DTYPE(work, kInt);
++    for (const at::Tensor* t : { &ids, &order, &starts, &counts, &work })
++        TORCH_CHECK(t->is_contiguous() && t->device() == ids.device(), "exl3_moe_route: tensors must be contiguous, on one device");
++    const int A = ids.numel(), E = starts.numel(), max_work = work.size(0);
++    TORCH_CHECK(order.numel() == A && counts.numel() == E && work.dim() == 2 && work.size(1) == 2,
++                "exl3_moe_route: shape mismatch");
++    TORCH_CHECK(max_work >= (A + 63) / 64 + std::min(A, E), "exl3_moe_route: work table too short");
++    TORCH_CHECK((3 * E + 1) * 4 <= 65536, "exl3_moe_route: too many experts");
++    if (!A) return;
++    const at::cuda::OptionalCUDAGuard device_guard(ids.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    hipLaunchKernelGGL(exl3_moe_route_kernel, dim3(1), dim3(EXL3_ROUTE_THREADS), (3 * E + 1) * sizeof(int), stream,
++                       (const int*) ids.data_ptr(), (int*) order.data_ptr(), (int*) starts.data_ptr(),
++                       (int*) counts.data_ptr(), (int2*) work.data_ptr(), A, E, max_work);
++    cuda_check(cudaPeekAtLastError());
++}
++
++/*
++A prefill chunk's routed experts (gfx1200/gfx1201): x [M, H] fp16; order int32 [A] (A = M * top_k: assignments
++sorted by expert, a = token * top_k + j); starts, counts int32 [E]; work int32 [n_work, 2] (expert, first row: one
++item per 64 rows of each expert); ptr_g/u/d int64 [E] trellis addresses; suh/svh stacked [E, dim] fp16; w fp32
++[A] (by assignment); act fp16 [A, I] (scratch); acc int64 [M, H] (zeroed by the caller), to which the weighted expert
++outputs are added in 2^-32 fixed point. Returns false, launching nothing, when the device or bit widths are not
++supported (gate and up K equal, 2..4; down K 2..4) or EXL3_MOE_PREFILL=0.
++*/
++bool exl3_moe_prefill
++(
++    const at::Tensor& x,
++    const at::Tensor& order,
++    const at::Tensor& starts,
++    const at::Tensor& counts,
++    const at::Tensor& work,
++    const at::Tensor& ptr_g,
++    const at::Tensor& ptr_u,
++    const at::Tensor& ptr_d,
++    const at::Tensor& suh_g,
++    const at::Tensor& svh_g,
++    const at::Tensor& suh_u,
++    const at::Tensor& svh_u,
++    const at::Tensor& suh_d,
++    const at::Tensor& svh_d,
++    const at::Tensor& w,
++    const at::Tensor& act,
++    const at::Tensor& acc,
++    int Kg,
++    int Ku,
++    int Kd,
++    bool mcg,
++    bool mul1,
++    double act_limit
++)
++{
++    static const bool on = []() {
++        const char* env = std::getenv("EXL3_MOE_PREFILL");
++        if (env && env[0] == '0') return false;
++        const std::string arch = at::cuda::getCurrentDeviceProperties()->gcnArchName;
++        return arch.rfind("gfx1200", 0) == 0 || arch.rfind("gfx1201", 0) == 0;
++    }();
++    if (!on || Kg != Ku || Kg < 2 || Kg > 4 || Kd < 2 || Kd > 4) return false;
++    TORCH_CHECK_DTYPE(x, kHalf);
++    TORCH_CHECK_DTYPE(act, kHalf);
++    TORCH_CHECK_DTYPE(w, kFloat);
++    TORCH_CHECK_DTYPE(acc, kLong);
++    TORCH_CHECK_DTYPE(order, kInt);
++    TORCH_CHECK_DTYPE(work, kInt);
++    for (const at::Tensor* t : { &x, &order, &starts, &counts, &work, &ptr_g, &ptr_u, &ptr_d, &suh_g, &svh_g, &suh_u,
++                                 &svh_u, &suh_d, &svh_d, &w, &act, &acc })
++        TORCH_CHECK(t->is_contiguous() && t->device() == x.device(), "exl3_moe_prefill: tensors must be contiguous, on one device");
++    const int M = x.size(0), H = x.size(1), I = act.size(1), A = order.numel(), E = starts.numel();
++    const int n_work = work.size(0);
++    TORCH_CHECK(H % 128 == 0 && I % 128 == 0, "exl3_moe_prefill: H and I must be multiples of 128");
++    if (I % (128 * EXL3_PF_GU_NT)) return false;
++    TORCH_CHECK(act.size(0) >= A && w.numel() >= A && acc.size(0) == M && acc.size(1) == H && A % M == 0,
++                "exl3_moe_prefill: shape mismatch");
++    TORCH_CHECK(svh_g.size(1) == I && suh_g.size(1) == H && suh_d.size(1) == I && svh_d.size(1) == H && counts.numel() == E,
++                "exl3_moe_prefill: scale shapes");
++    if (!n_work) return true;
++    const at::cuda::OptionalCUDAGuard device_guard(x.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    Exl3MoePrefillArgs p;
++    p.x = (const half*) x.data_ptr();
++    p.order = (const int*) order.data_ptr();
++    p.starts = (const int*) starts.data_ptr();
++    p.counts = (const int*) counts.data_ptr();
++    p.work = (const int2*) work.data_ptr();
++    p.B_g = (const uint16_t* const*) ptr_g.data_ptr();
++    p.B_u = (const uint16_t* const*) ptr_u.data_ptr();
++    p.B_d = (const uint16_t* const*) ptr_d.data_ptr();
++    p.suh_g = (const half*) suh_g.data_ptr();
++    p.svh_g = (const half*) svh_g.data_ptr();
++    p.suh_u = (const half*) suh_u.data_ptr();
++    p.svh_u = (const half*) svh_u.data_ptr();
++    p.suh_d = (const half*) suh_d.data_ptr();
++    p.svh_d = (const half*) svh_d.data_ptr();
++    p.w = (const float*) w.data_ptr();
++    p.act = (half*) act.data_ptr();
++    p.acc = (unsigned long long*) acc.data_ptr();
++    p.H = H;
++    p.I = I;
++    p.top_k = A / M;
++    p.act_limit = (float) act_limit;
++    const int cbo = mcg ? 3 : (mul1 ? 6 : 0);
++    hipLaunchKernelGGL(exl3_moe_prefill_gu_instances[Kg - 2 + cbo], dim3(I / (128 * EXL3_PF_GU_NT), n_work), dim3(512), 0, stream, p);
++    hipLaunchKernelGGL(exl3_moe_prefill_down_instances[Kd - 2 + cbo], dim3(H / 128, n_work), dim3(256), 0, stream, p);
++    cuda_check(cudaPeekAtLastError());
++    return true;
++}

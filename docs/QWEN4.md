@@ -1078,6 +1078,84 @@ Findings:
   ~0.5 GiB more at `N=15` than at `N=7`; vLLM's ReplaySSM, which drops those slots, does not cover GDN speculative
   decoding. At 16 GB this per-request state also limits concurrent speculative requests to small `N`.
 
+## Prefill MoE (2026-12-12)
+
+Prefill runs eagerly in 1,024-token chunks, and routed MoE took most of it. A torch profile of one warm 6,997-token
+prefill (offline) showed 3.45 s of GPU time in 3.95 s (1,772 tok/s), 2.47 s of it routed MoE: per expert group
+(up to 16 experts, ~16 groups per layer) `reconstruct_batch` wrote fp16 weights, `torch.bmm` multiplied them,
+`had_r_128_batch` rotated rows, and `index_add_` (fp32 atomics, 692 ms, 20% of GPU time) combined the outputs.
+
+Two changes, both exact and deterministic:
+
+1. **Combine** (plugin, `EXL3_MOE_EXACT_COMBINE`, default on). Each group's weighted down output is added into an
+   int64 accumulator in 2^-32 fixed point with integer atomics: ~20x faster than fp32 atomics on gfx1201 (2.28 ms
+   -> ~0.1 ms for 8,192 x 2,048 updates), the exact sum of the fp32 products, so independent of order. The group
+   buffers were also tightened (lazy output, per-projection gather, in-place rotations). Per layer (layers 20/21,
+   random routing): 9.0 -> 6.4 ms at 1,024 tokens, transient peak 59.7 -> 52.4 MiB.
+2. **Fused kernels** (patch 0014, `exl3_moe_prefill`, `EXL3_MOE_PREFILL`, default on with the extension). A whole
+   layer's routed experts in two launches: `exl3_moe_route` (one block) counts, scans and scatters the assignments
+   by expert on the device and lists 64-row work items (no host sync, `EXL3_MOE_DEVICE_ROUTE`); the gate/up kernel
+   rotates the token rows into LDS, decodes each trellis tile in registers once for all 64 rows and multiplies with
+   gfx12 WMMA, then applies the output rotations, silu and down's input rotation; the down kernel does the same and
+   adds the weighted rows into the fixed-point accumulator. No fp16 weights are written. The accumulator and the
+   activations (24 MiB at 1,024 tokens) live in `ops._wbuf`, the 32 MiB recon buffer reserved at load and idle
+   during MoE, so a layer allocates only its output; chunks over 1,365 tokens run as sub-chunks that fit.
+
+Per layer (layer 20, K 2/2/3, 1,024 tokens): 6.5 ms (exact combine) -> 1.40 ms; gate/up kernel 0.96 ms, down
+0.49 ms, routing 12 us. Transient peak 20.2 -> 4.0 MiB (the output). At 2,048 tokens: 7.8 -> 2.8 ms, 40.4 ->
+8.0 MiB. Against the fp32 reference (`test_moe_ops.py`) the fused output is as accurate as the per-token decode
+path (8.18e-4 / 8.19e-4 relative at 200 tokens, 8.10e-4 / 8.09e-4 at 1,024) and more accurate than the grouped path
+it replaces (8.8e-4): the down epilogue keeps the Hadamard, scale and routing weight in fp32 like the decode
+kernels' routed down output, where a first version rounded to fp16 twice. It is bitwise repeatable. Held-out
+perplexity (`offline_qwen4.py --ppl`, 39,882 tokens of committed repo docs and code, 2,048-token prompts): 4.1135 with
+patch 0013, 4.1122 with 0014 (mean NLL -0.0003, bootstrap 95% CI -0.0018..+0.0011, 10 of 21 chunks better); per-token
+differences are symmetric (53 of the 95 tokens that moved by more than 1 nat moved in 0014's favour), the signature
+of expert-routing near-ties flipping, not a bias. Greedy answers can flip the same way: at 137k the default
+profile once named the wrong largest code in the needle follow-up while recalling all five codes.
+
+Kernel notes:
+- The first build used 256 VGPRs and spilled to scratch: the chunk loop picked its trellis word buffer with
+  `cur = (kc & 1) ? wb : wa`, and LLVM kept both buffers plus per-element selects. ROCr sizes a scratch allocation
+  for every wave the device can hold and keeps it, which showed as +8 MiB fdinfo. Static buffers (the next chunk's
+  words copied into the current buffer after each chunk) took gate/up to 131 VGPRs and down to 103, no scratch,
+  and halved both kernels' time. Unrolling two chunks per trip did the same with twice the code (the code object
+  is loaded into VRAM whole; the 18 new kernels are 360 KB).
+- Gate/up row addresses are uniform per warp: buffer loads with the row offset in an SGPR instead of 64-bit
+  per-lane pointers (16 VGPRs).
+- The gate/up input rotation was 27% of that kernel, repeated by every column block. Two column tiles per warp
+  (256 columns per block, 188 VGPRs, 8 waves/SIMD) halve the repeats: gate/up 1.30 -> 0.96 ms.
+- Both kernels now decode ~550 G weights/s, near the VALU limit for decode + WMMA.
+
+End to end (6,997-token prompt, offline, `--kv-bytes 400000000`, two interleaved rounds each):
+
+| | prefill | fdinfo peak | peak allocated |
+|---|---:|---:|---:|
+| before (index_add_ combine) | 1,782 / 1,791 tok/s | 13,601 MiB | 12,860 MiB |
+| exact combine | 2,199 / 2,203 tok/s | 13,504 MiB | 12,860 MiB |
+| fused kernels (0014) | 4,325 / 4,327 tok/s (exact combine 2,122 / 2,130 in the same rounds) | 13,512 MiB | 12,860 MiB |
+
+Server, `vision-mtp3-256k-host`, 137k needle (5/5 in every run): 90.2 s / 14,303 MiB fdinfo before, 76.4 s / 14,219
+MiB with the exact combine, **45.8 s (2,990 tok/s) / 14,219 MiB** with the fused kernels (79.6 s / 14,219 MiB for
+the exact combine in the same session).
+
+The offline fdinfo is 9 MiB above the exact combine although peak allocated is the same: the peak is inside a GDN
+layer (161.6 MiB of transients: in_proj output 24 MiB, conv1d output 16 MiB, chunked delta-rule buffers), and its
+8 MiB requests got two new 20 MiB allocator segments, where before they were served from blocks the grouped MoE
+path had left cached at warm-up. The server's peak is unchanged.
+
+Small chunks: the fused path beats the per-token small-M path from ~32 rows (layer 20: equal at 32, 1.5x at 64,
+3.8x at 192), so with it the batched path starts above 32 tokens (`EXL3_MOE_FUSED_M`) instead of 192
+(`EXL3_MOE_LARGE_M`, still used for the expert-group path). Prompts of 33-192 tokens therefore round differently
+than with patch 0013, and greedy decodes after them can take other paths: on the offline 6-prompt bench (chat
+prompts of ~40-70 tokens) MTP-3 accepted 1,933 of 3,066 tokens instead of 1,936 and DFlash2 `N=5` 1,936 instead of
+1,980 (overall tok/s within run-to-run noise). With `EXL3_MOE_FUSED_M=192` the accepted counts match patch 0013
+exactly, which shows the decode kernels are unchanged.
+
+Chunk size: with the fused kernels a 2,048-token chunk runs MoE as two 1,024-token sub-chunks (the accumulator and
+activations would not fit the shared buffer), so larger chunks no longer save MoE time. The 2,048 / 4,096 rows
+measured on 2026-12-12 with the gather combine (+28% / +46% prefill, +326 MiB at 137k) predate this; the profiles
+keep 1,024.
+
 ## Open issues
 
 - **Octave quality.** Measured as KL against fp16 KV ([Octave KV cache](#octave-kv-cache)): about 1.6x fp8's, 97.0%

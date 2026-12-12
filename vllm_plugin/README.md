@@ -61,7 +61,7 @@ Status: experimental. Tested with two checkpoints on one GPU: Mia-AiLab's Qwen4-
 | `tools/longctx_bench.py`, `tools/concurrency_bench.py` | long-prompt prefill/decode, concurrent streams |
 | `tools/mem_probe.sh` | start a profile, report KV capacity and peak VRAM under stress |
 | `tools/calib_kv_means.py` | recompute `kv_means.pt` (run inside the image) |
-| `patches/exl3-fork/` | kernel patches `0001`–`0013` on the pinned fork (decode GEMV, multi-row verify GEMV, graph-safe fused Hadamards, lane-0 reduction fix, RDNA4 issue-rate pipelining, streaming hetero MRF + fused shared/dedup multi-token MoE, 1-token shared MoE, mixed-width grouped GEMV, rotation-overlap prefetch, slim serving VRAM build, segment multi-token MoE) |
+| `patches/exl3-fork/` | kernel patches `0001`–`0014` on the pinned fork (decode GEMV, multi-row verify GEMV, graph-safe fused Hadamards, lane-0 reduction fix, RDNA4 issue-rate pipelining, streaming hetero MRF + fused shared/dedup multi-token MoE, 1-token shared MoE, mixed-width grouped GEMV, rotation-overlap prefetch, slim serving VRAM build, segment multi-token MoE, fused MoE prefill) |
 | `patches/vllm-0.28.0-rdna4/` | legacy: vLLM 0.28 GDN metadata patch, mounted over the image by `run_exl3_server.sh` (main has the fix) |
 | `tests/xcheck_ext.py` | bitwise cross-check of two extension builds |
 | `tests/sweep_op.py` | fault-isolation sweep of the op over every checkpoint shape |
@@ -129,9 +129,19 @@ Qwen4 switches (defaults in parentheses):
   refuses to allocate unless `EXL3_ALLOW_PINNED_PLE=1` (it pins 38 GiB of host RAM);
 - `EXL3_PLE_HOST_UNIQUE` (1): dedup the step's n-gram ids with `np.unique` on the host instead of
   `torch.unique` (saves ~37 MiB of GPU code objects; same host sync);
-- `EXL3_MOE_LARGE_M` (192): token count above which eager MoE steps use the batched reconstruct path;
+- `EXL3_MOE_LARGE_M` (192): token count above which eager MoE steps use the batched expert-group path;
+  `EXL3_MOE_FUSED_M` (32): the same threshold while the fused prefill kernels (patch 0014) are available;
 - `EXL3_MOE_HOST_SORT` (1): that path sorts and counts expert assignments with numpy on the host (saves ~65 MiB of
   GPU code objects; the path already synced once);
+- `EXL3_MOE_PREFILL` (1, also read by the extension): with patch 0014 the batched path runs a layer's routed experts
+  in two fused kernels (`exl3_moe_prefill`: in-register trellis decode, WMMA, fused rotations / silu, int64
+  fixed-point combine) with the accumulator and activations in the shared recon buffer; 4.6x faster per 1,024-token
+  chunk, exact and deterministic. `0` (or an extension without it) uses the expert-group path below;
+- `EXL3_MOE_DEVICE_ROUTE` (1): the fused path sorts the expert assignments on the device (`exl3_moe_route`), so
+  prefill never waits on the host; `0` sorts them with numpy (one sync per layer);
+- `EXL3_MOE_EXACT_COMBINE` (1): the expert-group path adds each group's weighted output into an int64 2^-32
+  fixed-point accumulator with integer atomics (exact, order-independent, ~20x faster than the fp32 `index_add_`
+  atomics `0` restores); needs `EXL3_MOE_HOST_SORT=1`;
 - `EXL3_ROWWISE_MAX` (4): linear layers on 2..N rows that the multi-row GEMV cannot take (it is `mul1`-only) run the
   single-row GEMV per row instead of reconstructing the fp16 weight; this made MTP pay off on `mcg` checkpoints
   before the decode fusions (now MTP is no faster than plain decode);
@@ -229,6 +239,16 @@ counters). Products use `fdot2` up to 4 rows and gfx12 WMMA from 5. Verify windo
 `T=6..8` and ~50% at `T=16`: DFlash2 `N=7` +7.7%, `N=5` +2.8%, MTP-3 +4.4%, two concurrent `N=4` requests +18.6%
 (see `docs/QWEN4.md`, segment MoE kernel). `EXL3_MOE_SEG=0` turns it off. Without it, or with an extension that
 lacks the patch, the plugin keeps the `T <= 8` limit.
+
+Patch 0014 (`0014-moe-prefill-fused.patch`, new unit `rocm/quant/exl3_moe_prefill_rdna.hip`) adds `exl3_moe_route`
+and `exl3_moe_prefill` for the eager batched MoE path (prefill chunks). One block sorts the assignments by expert on
+the device into 64-row work items; a gate/up kernel (16 warps, 256 columns of gate and of up per block) rotates the
+token rows into LDS, decodes each trellis tile in registers once for all rows and multiplies with gfx12 WMMA, then
+fuses the output rotations, silu and down's input rotation; a down kernel adds the weighted rows into an int64
+2^-32 fixed-point accumulator (exact, order-independent). No fp16 weight copy, no host sync, no scratch. Per
+1,024-token chunk the MoE layer takes 1.40 ms instead of 6.5 ms; 7k prefill 2.0x, 137k needle 79.6 -> 45.8 s with
+the same VRAM peak (see `docs/QWEN4.md`, prefill MoE). Bits 2-4 and gate/up of equal width; `EXL3_MOE_PREFILL=0`
+or anything else falls back to the expert-group path.
 
 The kernel extension must include `patches/exl3-fork/0004-block-reduce-broadcast-lane0.patch`: without it the
 gated shared-expert merge is wrong on AMD and MoE outputs are 20-40% off (see `docs/QWEN4.md`, finding 1).
